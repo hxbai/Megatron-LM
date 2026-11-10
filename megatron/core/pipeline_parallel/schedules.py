@@ -1175,8 +1175,12 @@ def forward_backward_pipelining_with_interleaving(
 
     model_type = get_model_type(model[0])
 
-    tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
-    tensor_shape[0] = tensor_shape[0] // cp_group.size()
+    if config.variable_seq_lengths and config.pipeline_p2p_fixed_shape:
+        # Packed THD tensors already use the padded CP-local length and batch one.
+        tensor_shape = [config.max_seqlen_per_dp_cp_rank, 1, _get_pipeline_hidden_size(config)]
+    else:
+        tensor_shape = [seq_length, micro_batch_size, _get_pipeline_hidden_size(config)]
+        tensor_shape[0] = tensor_shape[0] // cp_group.size()
     if config.sequence_parallel:
         tensor_shape[0] = tensor_shape[0] // tp_group.size()
 

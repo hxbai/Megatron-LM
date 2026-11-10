@@ -453,12 +453,7 @@ class ModelParallelConfig:
     sequence-packing scheduler, maximum-size packed-sequence padding, and static context
     parallelism.
 
-    Supported only by ``forward_backward_pipelining_without_interleaving``, the sole caller of
-    ``get_tensor_shapes()`` where the fixed packed shape is derived. The interleaved (VPP)
-    schedule computes its own ``seq_length // cp_size`` buffer, so any non-``None``
-    ``virtual_pipeline_model_parallel_size`` is rejected rather than silently posting mismatched
-    receive buffers. ``TransformerConfig`` repeats this check after resolving a flexible pipeline
-    layout, which can derive VPP after this base class has initialized.
+    Both interleaved and non-interleaved schedules derive the fixed packed receive shape.
 
     ``mtp_standalone=True`` keeps the dynamic shape protocol unconditionally, making this flag a
     no-op; ``__post_init__`` warns in that case so the absent speedup is not mistaken for a
@@ -587,17 +582,6 @@ class ModelParallelConfig:
             self.sequence_parallel,
         )[1]
 
-    def _validate_pipeline_p2p_fixed_shape_schedule(self) -> None:
-        """Reject schedules that do not derive the configured fixed packed shape."""
-        if self.pipeline_p2p_fixed_shape and self.virtual_pipeline_model_parallel_size is not None:
-            raise ValueError(
-                "pipeline_p2p_fixed_shape is not supported with virtual pipeline "
-                "parallelism. The interleaved schedule derives its own "
-                "seq_length // cp_size pipeline buffer rather than calling "
-                "get_tensor_shapes(), so skipping the shape exchange would post "
-                "mismatched irecv buffers."
-            )
-
     def _warn_if_pipeline_p2p_fixed_shape_has_no_effect(self) -> None:
         """Warn when standalone MTP keeps the dynamic shape protocol enabled."""
         if self.pipeline_p2p_fixed_shape and self.mtp_standalone:
@@ -648,11 +632,6 @@ class ModelParallelConfig:
                     "pipeline_p2p_fixed_shape requires max_seqlen_per_dp_cp_rank to be set; it "
                     "defines the fixed pipeline receive-buffer sequence length."
                 )
-            # `is not None`, not `> 1`: get_forward_backward_func() selects the interleaved
-            # schedule on `vp_size is not None`, so a size of 1 already routes there even
-            # though it looks degenerate. arguments.py normalizes 1 -> None for the training
-            # entrypoints, but a config built directly against mcore does not get that.
-            self._validate_pipeline_p2p_fixed_shape_schedule()
             if (
                 self.sequence_parallel
                 and self.max_seqlen_per_dp_cp_rank % self.tensor_model_parallel_size != 0
