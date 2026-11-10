@@ -82,3 +82,22 @@ def test_final_index_lowering_replays():
         )
 
     assert_replays_bit_exact(run, (cu,), backward=False, contention=True)
+
+
+def test_projection_compaction_replays():
+    from megatron.core.ops.attention.csa import thd_layout_kernels as kernels
+
+    if not torch.cuda.is_available() or not kernels._CUTE_AVAILABLE:
+        pytest.skip("requires CUDA and CuTeDSL")
+    seeded()
+    cu = torch.tensor([0, 37, 37, 700, 1024], dtype=torch.int32, device="cuda")
+    layout = kernels.build_cp_compressor_layout(cu, 512, 512, 2, 4)
+    x = torch.randn(512, 1, 16, device="cuda", requires_grad=True)
+    gate = torch.randn_like(x, requires_grad=True)
+    halo = torch.randn(layout.boundary_rows, 1, 16, device="cuda", requires_grad=True)
+    halo_gate = torch.randn_like(halo, requires_grad=True)
+
+    def run(local, scores, boundary, boundary_scores):
+        return kernels.CompressorProjectionCompact.apply(local, scores, boundary, boundary_scores, layout)
+
+    assert_replays_bit_exact(run, (x, gate, halo, halo_gate), contention=True)

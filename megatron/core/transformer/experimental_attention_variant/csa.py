@@ -418,6 +418,22 @@ class CompressorInterface(Protocol):
         """Compress explicitly grouped packed tokens."""
         ...
 
+    def _cp_requires_single_projection(self) -> bool:
+        """Whether deferred/FSDP wgrad requires a single projection call."""
+        ...
+
+    def forward_packed_cp(
+        self,
+        x: torch.Tensor,
+        boundary_hidden: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        layout: thd_layout_kernels.CPCompressorLayout,
+        max_seqlen_q: int,
+        pre_compacted_hidden: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Project local/halo inputs before compacting compressor channels."""
+        ...
+
 
 class CompressorBuilder(Protocol):
     """Builder protocol for CSA compressors."""
@@ -452,6 +468,31 @@ def _pool_compressor_values(
     """Pool compressor values with FP32 weights, products, and reduction."""
     weights = torch.softmax(score, dim=1, dtype=torch.float32)
     return (kv.float() * weights).sum(dim=1).to(output_dtype)
+
+
+def _weight_requires_single_cp_projection(weight: nn.Parameter) -> bool:
+    """True when fused wgrad will overwrite ``main_grad`` for this weight.
+
+    ``overwrite_main_grad`` is the runtime contract, but Megatron FSDP only sets
+    it inside the linear pre-forward unshard hook. ``optim_grads`` and
+    fine-grained param-gather wrapping therefore look unset on the first
+    compressor forward, even though both backward GEMMs will copy into the same
+    buffer. Fall back using FSDP state that exists as soon as the wrapper is
+    constructed. ``is_first_microbatch=None`` cannot override that copy.
+    """
+    if getattr(weight, "overwrite_main_grad", False):
+        return True
+    fsdp = getattr(weight, "_megatron_fsdp_model", None)
+    if fsdp is None:
+        return False
+    strategy = getattr(fsdp, "data_parallel_sharding_strategy", "no_shard")
+    if strategy == "no_shard":
+        return False
+    if getattr(fsdp, "enable_fine_grained_param_gather_hook", False):
+        return True
+    # These strategies do not install TransformerLayer FSDP units, so the
+    # unshard hook (and overwrite_main_grad) runs on the linear itself.
+    return strategy in ("optim", "optim_grads")
 
 
 class Compressor(MegatronModule):
@@ -649,6 +690,92 @@ class Compressor(MegatronModule):
         new_tensor[:, :ratio] = prev_data
         return new_tensor
 
+    def _cp_requires_single_projection(self) -> bool:
+        """Whether wgrad's per-call contract requires the original CP projection.
+
+        FSDP sets ``overwrite_main_grad`` in the linear pre-forward unshard hook.
+        ``_forward_thd_cp`` inspects the flag before that hook runs, so also use
+        wrapping state that exists as soon as FSDP is constructed.
+        """
+        if self.config.delay_wgrad_compute:
+            return True
+        return any(
+            _weight_requires_single_cp_projection(linear.weight)
+            for linear in (self.linear_wkv, self.linear_wgate)
+        )
+
+    def forward_packed_cp(
+        self,
+        x: torch.Tensor,
+        boundary_hidden: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        layout: thd_layout_kernels.CPCompressorLayout,
+        max_seqlen_q: int,
+        pre_compacted_hidden: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Project original CP inputs before compacting the much narrower KV/gate.
+
+        The linear backward saves the original local hidden storage, which is
+        already retained by attention, instead of a separate hidden-size compact
+        buffer. Only the required compressor halo is projected. Attention and
+        indexer compressors share the integer layout, including its inverse map.
+        ``pre_compacted_hidden`` keeps the fallback's high-dimensional input
+        shared across the two compressors as well.
+        """
+        linears = (self.linear_wkv, self.linear_wgate)
+        # Deferred wgrad stores one GEMM per backward_dw call. FSDP can likewise
+        # request a single overwrite of main_grad. Preserve their single-call
+        # contract instead of splitting a projection into two invocations.
+        projected_kv_score = None
+        if pre_compacted_hidden is not None:
+            x = pre_compacted_hidden
+        elif self._cp_requires_single_projection():
+            x, *_ = cp_utils.prepare_cp_compressor_input(
+                x,
+                boundary_hidden,
+                cu_seqlens,
+                layout.global_start,
+                layout.cp_size,
+                self.compress_ratio,
+            )
+        else:
+            if boundary_hidden.shape[0] < layout.boundary_rows:
+                raise ValueError("CP boundary is shorter than the compressor halo.")
+            boundary = boundary_hidden[-layout.boundary_rows :]
+            projections = []
+            with get_fp8_disabled_context(self.config):
+                for linear in linears:
+                    # BF16 has no quantized weight transpose to cache. Passing
+                    # is_first_microbatch=None via TELinear also makes both GEMMs
+                    # accumulate into the zeroed main_grad: otherwise backward's
+                    # last GEMM can overwrite the other half on microbatch one.
+                    # FSDP's overwrite_main_grad still forces a copy, so this
+                    # path must not run when FSDP wrapping will set that flag.
+                    cache_setting = getattr(linear, "disable_parameter_transpose_cache", None)
+                    if cache_setting is not None:
+                        linear.disable_parameter_transpose_cache = True
+                    try:
+                        local, _ = linear(x)
+                        halo, _ = linear(boundary)
+                    finally:
+                        if cache_setting is not None:
+                            linear.disable_parameter_transpose_cache = cache_setting
+                    projections.append((local, halo))
+            (local_kv, boundary_kv), (local_score, boundary_score) = projections
+            projected_kv_score = thd_layout_kernels.CompressorProjectionCompact.apply(
+                local_kv, local_score, boundary_kv, boundary_score, layout
+            )
+        return self.forward_packed(
+            x,
+            cu_seqlens,
+            max_seqlen_q=max_seqlen_q,
+            compressed_group_ids=layout.group_ids,
+            compressed_position_ids=layout.position_ids,
+            local_cu_seqlens=layout.local_cu_seqlens,
+            local_cu_seqlens_compressed=layout.local_cu_seqlens_compressed,
+            projected_kv_score=projected_kv_score,
+        )
+
     def forward_packed(
         self,
         x: torch.Tensor,
@@ -659,6 +786,7 @@ class Compressor(MegatronModule):
         compressed_position_ids: torch.Tensor,
         local_cu_seqlens: Optional[torch.Tensor] = None,
         local_cu_seqlens_compressed: Optional[torch.Tensor] = None,
+        projected_kv_score: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Pool fixed-capacity complete groups and their overlapping predecessors.
 
@@ -668,7 +796,7 @@ class Compressor(MegatronModule):
         """
         total_comp = compressed_group_ids.shape[0]
         ratio = self.compress_ratio
-        kv, score = self._project(x)
+        kv, score = self._project(x) if projected_kv_score is None else projected_kv_score
         # Direct packed entry bypasses this module's parameter pre-hook.
         ensure_params_ready([self.ape])
         compressed = None
@@ -678,8 +806,15 @@ class Compressor(MegatronModule):
             else:
                 local_cu, local_cuc = local_cu_seqlens, local_cu_seqlens_compressed
             compressed = maybe_compress_thd_fused(
-                kv, score, self.ape, local_cu, local_cuc, total_comp,
-                ratio=ratio, head_dim=self.head_dim, coff=self.coff,
+                kv,
+                score,
+                self.ape,
+                local_cu,
+                local_cuc,
+                total_comp,
+                ratio=ratio,
+                head_dim=self.head_dim,
+                coff=self.coff,
             )
         if compressed is None:
             kv = kv.reshape(total_comp, ratio, 1, -1)
@@ -1652,23 +1787,42 @@ class CompressedSparseAttention(MegatronModule):
         local_compressed_kv_grad_edge = None
         compressed_kv_rs_state = None
         if self.compressor is not None and ratio > 1:
-            # ---- Step 3: build fixed-capacity compressor input ----------------
-
-            # ``hidden_compact`` packs the local and boundary tokens needed by the
-            # Compressor. Tensor operations also provide RoPE positions, global
-            # compressed prefixes and the sequence-major -> rank-major gather map.
-            (
-                hidden_compact,
-                compressed_group_ids,
-                compressed_position_ids,
-                local_cu_seqlens,
-                local_cu_seqlens_compressed,
-                cu_seqlens_compressed,
-                seq_to_rank_row,
-            ) = cp_utils.prepare_cp_compressor_input(
-                x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio,
-                return_local_prefixes=True,
-            )
+            # Share row maps between attention and indexer compressors. Project
+            # original hidden storage before compacting the narrower KV/gate.
+            compressor_layout = None
+            hidden_compact = None
+            if x.is_cuda and thd_layout_kernels._CUTE_AVAILABLE:
+                compressor_layout = thd_layout_kernels.build_cp_compressor_layout(
+                    cu_seqlens, global_start, l_local, cp_size, ratio
+                )
+                compressed_group_ids = compressor_layout.group_ids
+                compressed_position_ids = compressor_layout.position_ids
+                local_cu_seqlens = compressor_layout.local_cu_seqlens
+                local_cu_seqlens_compressed = compressor_layout.local_cu_seqlens_compressed
+                cu_seqlens_compressed = compressor_layout.cu_seqlens_compressed
+                seq_to_rank_row = compressor_layout.seq_to_rank_row
+            if (
+                compressor_layout is None
+                or self.compressor._cp_requires_single_projection()
+                or (indexer is not None and indexer.compressor._cp_requires_single_projection())
+            ):
+                (
+                    hidden_compact,
+                    compressed_group_ids,
+                    compressed_position_ids,
+                    local_cu_seqlens,
+                    local_cu_seqlens_compressed,
+                    cu_seqlens_compressed,
+                    seq_to_rank_row,
+                ) = cp_utils.prepare_cp_compressor_input(
+                    x,
+                    boundary_hidden,
+                    cu_seqlens,
+                    global_start,
+                    cp_size,
+                    ratio,
+                    return_local_prefixes=True,
+                )
 
             if indexer is not None:
                 # ---- Step 4: optional indexer compressed path -----------------
@@ -1679,15 +1833,27 @@ class CompressedSparseAttention(MegatronModule):
                     )
 
                 nvtx_range_push("dsv4_cp_indexer_k_compressor")
-                indexer_compressed_local = indexer.compressor.forward_packed(
-                    hidden_compact.detach(),
-                    cu_seqlens,
-                    max_seqlen_q=max_seqlen_q,
-                    compressed_group_ids=compressed_group_ids,
-                    compressed_position_ids=compressed_position_ids,
-                    local_cu_seqlens=local_cu_seqlens,
-                    local_cu_seqlens_compressed=local_cu_seqlens_compressed,
-                )
+                if compressor_layout is not None:
+                    indexer_compressed_local = indexer.compressor.forward_packed_cp(
+                        indexer_x,
+                        boundary_hidden.detach(),
+                        cu_seqlens,
+                        compressor_layout,
+                        max_seqlen_q=max_seqlen_q,
+                        pre_compacted_hidden=(
+                            hidden_compact.detach() if hidden_compact is not None else None
+                        ),
+                    )
+                else:
+                    indexer_compressed_local = indexer.compressor.forward_packed(
+                        hidden_compact.detach(),
+                        cu_seqlens,
+                        max_seqlen_q=max_seqlen_q,
+                        compressed_group_ids=compressed_group_ids,
+                        compressed_position_ids=compressed_position_ids,
+                        local_cu_seqlens=local_cu_seqlens,
+                        local_cu_seqlens_compressed=local_cu_seqlens_compressed,
+                    )
                 nvtx_range_pop("dsv4_cp_indexer_k_compressor")
                 # Build this edge before the independent attention
                 # compressor and indexer projection branches. Their newer
@@ -1707,15 +1873,25 @@ class CompressedSparseAttention(MegatronModule):
 
             # ---- Step 5: attention compressed KV path -------------------------
             nvtx_range_push("dsv4_cp_attention_kv_compressor")
-            compressed_kv_local = self.compressor.forward_packed(
-                hidden_compact,
-                cu_seqlens,
-                max_seqlen_q=max_seqlen_q,
-                compressed_group_ids=compressed_group_ids,
-                compressed_position_ids=compressed_position_ids,
-                local_cu_seqlens=local_cu_seqlens,
-                local_cu_seqlens_compressed=local_cu_seqlens_compressed,
-            )
+            if compressor_layout is not None:
+                compressed_kv_local = self.compressor.forward_packed_cp(
+                    x,
+                    boundary_hidden,
+                    cu_seqlens,
+                    compressor_layout,
+                    max_seqlen_q=max_seqlen_q,
+                    pre_compacted_hidden=hidden_compact,
+                )
+            else:
+                compressed_kv_local = self.compressor.forward_packed(
+                    hidden_compact,
+                    cu_seqlens,
+                    max_seqlen_q=max_seqlen_q,
+                    compressed_group_ids=compressed_group_ids,
+                    compressed_position_ids=compressed_position_ids,
+                    local_cu_seqlens=local_cu_seqlens,
+                    local_cu_seqlens_compressed=local_cu_seqlens_compressed,
+                )
             nvtx_range_pop("dsv4_cp_attention_kv_compressor")
             if indexer is not None:
                 # Create this edge before the independent indexer projection
