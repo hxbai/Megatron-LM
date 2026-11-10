@@ -471,3 +471,32 @@ def test_mhc_schedule_matches_pp1(
                 f"reference_l2={reference.norm().item():.8g}\n{error}"
             )
     assert not gradient_errors, "\n\n".join(gradient_errors)
+
+
+@pytest.mark.parametrize("sequence_parallel,tp_size", [(False, 1), (True, 2)])
+@pytest.mark.parametrize("mhc", [False, True])
+def test_fixed_packed_pipeline_shape(sequence_parallel, tp_size, mhc):
+    config = TransformerConfig(
+        num_layers=4,
+        hidden_size=64,
+        num_attention_heads=4,
+        pipeline_model_parallel_size=2,
+        pipeline_dtype=torch.float32,
+        tensor_model_parallel_size=tp_size,
+        sequence_parallel=sequence_parallel,
+        pipeline_p2p_fixed_shape=True,
+        sequence_packing_scheduler="dp_balanced",
+        max_seqlen_per_dp_cp_rank=2048,
+        pad_packed_seq_alignment="max",
+        enable_mhc_connections=mhc,
+        mhc_num_residual_streams=4,
+    )
+    assert config.variable_seq_lengths
+    assert get_tensor_shapes(
+        seq_length=65536,
+        decoder_seq_length=None,
+        micro_batch_size=8,
+        config=config,
+        tp_group=SimpleNamespace(size=lambda: tp_size),
+        cp_group=SimpleNamespace(size=lambda: 32),
+    ) == [(2048 // tp_size, 1, 256 if mhc else 64)]

@@ -2136,14 +2136,20 @@ def get_tensor_shapes(
     """
     tensor_shapes = []
 
-    if config.variable_seq_lengths:
+    use_fixed_packed_shape = config.variable_seq_lengths and config.pipeline_p2p_fixed_shape
+    if config.variable_seq_lengths and not use_fixed_packed_shape:
         # Shapes exchanged dynamically during P2P communication
         tensor_shapes.append(())
         return tensor_shapes
 
     # Fixed sequence lengths - compute shape
-    effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
-    effective_seq_length = effective_seq_length // cp_group.size()
+    if use_fixed_packed_shape:
+        # THD packing flattens each local padded batch to (T, 1, H).
+        effective_seq_length = config.max_seqlen_per_dp_cp_rank
+        micro_batch_size = 1
+    else:
+        effective_seq_length = decoder_seq_length if decoder_seq_length is not None else seq_length
+        effective_seq_length = effective_seq_length // cp_group.size()
 
     if config.sequence_parallel:
         effective_seq_length = effective_seq_length // tp_group.size()
@@ -2230,6 +2236,17 @@ def forward_backward_pipelining_without_interleaving(
             if not config.variable_seq_lengths:
                 raise ValueError(
                     "config.variable_seq_lengths=True required for multi-module pipelines"
+                )
+            # Same reason the line above demands the dynamic protocol: modules exchange
+            # differently-shaped activations across a boundary (e.g. vision encoder -> language
+            # model), which only the per-boundary handshake resolves. pipeline_p2p_fixed_shape
+            # keeps variable_seq_lengths True while skipping that handshake, so it would derive
+            # one config.hidden_size-based shape for every boundary.
+            if config.pipeline_p2p_fixed_shape:
+                raise ValueError(
+                    "pipeline_p2p_fixed_shape is not supported for multi-module pipelines; "
+                    "their inter-module activation shapes differ per boundary and require the "
+                    "dynamic shape exchange."
                 )
             if pg_collection.has_language_model():
                 cp_size = pg_collection.get_language_model_cp_size()
