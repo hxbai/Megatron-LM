@@ -62,8 +62,7 @@ def test_contiguous_rope_position_mapping_replays():
 
     def run(value):
         return fused_mla_rope_out_of_place(
-            value, cos, sin, 64, 64, cu_seqlens_q=cu, thd_global_start=80,
-            remove_interleaving=True,
+            value, cos, sin, 64, 64, cu_seqlens_q=cu, thd_global_start=80, remove_interleaving=True
         )
 
     assert_replays_bit_exact(run, (x,), contention=True)
@@ -98,6 +97,11 @@ def test_projection_compaction_replays():
     halo_gate = torch.randn_like(halo, requires_grad=True)
 
     def run(local, scores, boundary, boundary_scores):
-        return kernels.CompressorProjectionCompact.apply(local, scores, boundary, boundary_scores, layout)
+        return kernels.CompressorProjectionCompact.apply(
+            local, scores, boundary, boundary_scores, layout
+        )
 
     assert_replays_bit_exact(run, (x, gate, halo, halo_gate), contention=True)
+
+
+# CC 10.7 uses the sm_100f runtime compilation target for the same replay cases.
