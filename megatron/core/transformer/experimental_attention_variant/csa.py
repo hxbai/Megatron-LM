@@ -11,6 +11,10 @@ import torch.nn as nn
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
+from megatron.core.ops.attention.csa.fused_compressor import (
+    grouped_compressor_prefixes,
+    maybe_compress_thd_fused,
+)
 from megatron.core.ops.attention.csa.output_rope import OutputRopeParams
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -482,6 +486,7 @@ class Compressor(MegatronModule):
         self.head_dim = head_dim
         self.overlap = compress_ratio == 4
         self.coff = 1 + int(self.overlap)
+        self.use_fused_compressor = use_fused_dsa_kernels(config)
         self.rotate = rotate
         self.qk_pos_emb_head_dim = config.qk_pos_emb_head_dim
 
@@ -659,15 +664,23 @@ class Compressor(MegatronModule):
         total_comp = compressed_group_ids.shape[0]
         ratio = self.compress_ratio
         kv, score = self._project(x)
-        kv = kv.reshape(total_comp, ratio, 1, -1)
-        # forward_packed is called directly, bypassing this module's forward pre-hook.
+        # Direct packed entry bypasses this module's parameter pre-hook.
         ensure_params_ready([self.ape])
-        score = score.reshape(total_comp, ratio, 1, -1) + self.ape.view(1, ratio, 1, -1)
-        if self.overlap:
-            is_first = compressed_group_ids == 0
-            kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
-            score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
-        compressed = _pool_compressor_values(kv, score, x.dtype)
+        compressed = None
+        if self.use_fused_compressor:
+            local_cu, local_cuc = grouped_compressor_prefixes(compressed_group_ids, ratio)
+            compressed = maybe_compress_thd_fused(
+                kv, score, self.ape, local_cu, local_cuc, total_comp,
+                ratio=ratio, head_dim=self.head_dim, coff=self.coff,
+            )
+        if compressed is None:
+            kv = kv.reshape(total_comp, ratio, 1, -1)
+            score = score.reshape(total_comp, ratio, 1, -1) + self.ape.view(1, ratio, 1, -1)
+            if self.overlap:
+                is_first = compressed_group_ids == 0
+                kv = self._overlap_transform_thd(kv, is_first, fill_value=0)
+                score = self._overlap_transform_thd(score, is_first, fill_value=float("-inf"))
+            compressed = _pool_compressor_values(kv, score, x.dtype)
         compressed = apply_module(self.norm)(compressed)
         if self.config.apply_rope_fusion:
             cos, sin = self.rotary_pos_emb.get_cached_cos_sin(

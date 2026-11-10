@@ -198,6 +198,7 @@ def test_packed_compressor_uses_updated_ape(monkeypatch):
     module = SimpleNamespace(
         ape=ape,
         compress_ratio=2,
+        use_fused_compressor=False,
         _project=lambda x: (x, torch.zeros_like(x)),
         overlap=False,
         norm=torch.nn.Identity(),

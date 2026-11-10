@@ -109,6 +109,15 @@ R = "tests/unit_tests/context_parallel/runtime/"
 
 KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
+        name="csa_frontend_compressor",
+        sources=("megatron/core/ops/attention/csa/fused_compressor.py",),
+        tests=(K + "test_csa_compressor_backends.py",),
+        kind="dispatch",
+        notes="Forward and KV/gate gradients replay bit-exactly. Atomic FP32 dAPE "
+        "is nondeterministic; strict deterministic mode selects eager pooling.",
+    ),
+
+    KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
         tests=(K + "test_csa_output_rope.py",),
