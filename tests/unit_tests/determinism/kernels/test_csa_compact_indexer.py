@@ -4,6 +4,7 @@
 import pytest
 import torch
 
+from megatron.core.ops.attention.csa import thd_indexer_kernels
 from megatron.core.quantization import indexer_quantization
 from megatron.core.transformer.experimental_attention_variant.csa_utils import (
     fused_sparse_attention,
@@ -75,3 +76,18 @@ def test_compact_metadata_replays():
         return compact_cu, rows, packed, candidates, scale_cu
 
     assert_replays_bit_exact(run, (value,), backward=False, contention=True)
+
+
+def test_thd_indexer_metadata_and_selection_replay():
+    seeded()
+    cu_q = torch.tensor([0, 65, 65, 256], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 16, 16, 63], device="cuda", dtype=torch.int32)
+    offsets = torch.tensor([7, 0, 3], device="cuda", dtype=torch.int32)
+    scores = torch.randn(256, 64, device="cuda")
+    ids = torch.randint(-1, 70, (256, 32), device="cuda", dtype=torch.int32)
+
+    def run(score, selected):
+        lengths = thd_indexer_kernels.build_seq_lens(cu_q, cu_k, 256, 4, offsets)
+        return thd_indexer_kernels.sanitize_topk(selected, score, lengths, 128)
+
+    assert_replays_bit_exact(run, (scores, ids), backward=False, contention=True)

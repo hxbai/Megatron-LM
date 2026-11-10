@@ -158,14 +158,16 @@ def _raw_output_rope(
         seq_num,
         cu_seqlens_q,
         position_ids,
-        x.stride(0),
-        x.stride(1),
-        cos.stride(0),
-        sin.stride(0),
-        cp_rank,
-        cp_size,
+        thd_global_start=0,
+        stride_x_seq=x.stride(0),
+        stride_x_nheads=x.stride(1),
+        stride_cos_seq=cos.stride(0),
+        stride_sin_seq=sin.stride(0),
+        cp_rank=cp_rank,
+        cp_size=cp_size,
         INVERSE=inverse,
         REMOVE_INTERLEAVING=remove_interleaving,
+        HAS_THD_GLOBAL_START=False,
     )
     return t
 

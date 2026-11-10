@@ -30,6 +30,7 @@ from typing import Optional, Tuple
 import torch
 from torch import Tensor
 
+from megatron.core.ops.attention.csa import thd_indexer_kernels
 from megatron.core.ops.attention.csa.output_rope import (
     OutputRopeParams,
     undo_output_rope_for_backward,
@@ -48,6 +49,7 @@ from megatron.core.quantization.indexer_quantization import (
 )
 
 from ..dsa_cudnn_kernels import _get_head_padding, _pad_attn_target_heads
+from . import csa_indexer_loss_kernels
 from .csa_teacher_lse import csa_teacher_lse_unsupported_reason, fused_csa_teacher_lse
 
 # ---------------------------------------------------------------------------
@@ -1522,16 +1524,9 @@ def _indexer_topk_core(
     sk = int(max_seqlen_kv)
     total_q = q.shape[0]
 
-    row_idx = torch.arange(total_q, device=device, dtype=torch.int32)
-    row_batch_ids = batch_of_row(cu_seqlens_q, total_q=total_q)
-    row_valid = row_idx < cu_seqlens_q[-1]
-    pos_in_seq = row_idx - cu_seqlens_q[row_batch_ids]
-    if q_causal_offsets is not None:
-        pos_in_seq = pos_in_seq + q_causal_offsets[row_batch_ids]
-    pos_in_seq = torch.where(row_valid, pos_in_seq, torch.zeros_like(pos_in_seq))
-    seqlen_kv_per_row = (cu_seqlens_kv[1:] - cu_seqlens_kv[:-1])[row_batch_ids]
-    seq_lens = ((pos_in_seq + 1) // ratio).clamp(max=seqlen_kv_per_row).to(torch.int32).contiguous()
-    seq_lens = torch.where(row_valid, seq_lens, torch.zeros_like(seq_lens))
+    seq_lens = thd_indexer_kernels.build_seq_lens(
+        cu_seqlens_q, cu_seqlens_kv, total_q, ratio, q_causal_offsets
+    )
 
     # ---------------- Shared: radix top-K + pad-to-topk -----------------
     topk_k = min(topk, sk)
@@ -1540,19 +1535,10 @@ def _indexer_topk_core(
     )
     topk_indices = tk_result["indices"]  # (total_q, topk_k) int32
 
-    if topk_k < topk:
-        pad = torch.full((total_q, topk - topk_k), -1, dtype=torch.int32, device=device)
-        topk_indices = torch.cat([topk_indices, pad], dim=-1)
-
-    row_valid = (topk_indices >= 0) & (topk_indices < seq_lens.unsqueeze(1))
-    topk_indices = topk_indices.masked_fill(~row_valid, -1)
-    safe_topk = topk_indices.clamp(min=0, max=sk - 1).to(torch.long)
-    selected_scores = torch.gather(scores_flat, dim=-1, index=safe_topk)
-    selected_valid = (topk_indices >= 0) & (topk_indices < sk) & torch.isfinite(selected_scores)
-    topk_indices = topk_indices.masked_fill(~selected_valid, -1)
-    topk_length = (topk_indices >= 0).sum(dim=-1).int()
-
-    return topk_indices.int(), topk_length, scores, None
+    topk_indices, topk_length = thd_indexer_kernels.sanitize_topk(
+        topk_indices, scores_flat, seq_lens, output_width=topk
+    )
+    return topk_indices.int(), topk_length, scores_flat, None
 
 
 def _indexer_topk_bshd(
@@ -1835,20 +1821,9 @@ def _kl_loss_from_target_predict(
     positions. Per-token-loss mode returns a raw local sum so finalize can
     apply the global token divisor.
     """
-    eps = _CLIP_PROB_MIN
-    t = target.clamp(min=eps)
-    p = predict.clamp(min=eps)
-    kl_per_row = (t * (torch.log(t) - torch.log(p))).sum(dim=-1)  # (B, S_q)
-
-    row_valid = (topk_indices >= 0).any(dim=-1)  # (B, S_q)
-    kl_per_row = torch.where(row_valid, kl_per_row, torch.zeros_like(kl_per_row))
-    loss = kl_per_row.sum() if calculate_per_token_loss else kl_per_row.mean()
-    return loss_coeff * loss
-
-
-# ---------------------------------------------------------------------------
-# Dense path (``sparse_loss=False``) — full-KV indexer loss
-# ---------------------------------------------------------------------------
+    return csa_indexer_loss_kernels.sparse_kl_loss(
+        target, predict, topk_indices, loss_coeff, calculate_per_token_loss
+    )
 
 
 def _compute_dense_indexer_score(
@@ -1964,6 +1939,25 @@ def _kl_loss_from_dense_scores(
     kl_per_row = torch.where(row_valid, kl_per_row, torch.zeros_like(kl_per_row))
     loss = kl_per_row.sum() if calculate_per_token_loss else kl_per_row.mean()
     return loss_coeff * loss
+
+
+def _scale_indexer_grads(grad_loss: Tensor, *grads: Tensor) -> Tuple[Tensor, ...]:
+    """Scale independent indexer gradients with one foreach launch per dtype group."""
+    if not grads:
+        return ()
+
+    grouped_grads: dict[
+        tuple[torch.device, torch.dtype, torch.layout], list[tuple[int, Tensor]]
+    ] = {}
+    for index, grad in enumerate(grads):
+        grouped_grads.setdefault((grad.device, grad.dtype, grad.layout), []).append((index, grad))
+
+    scaled_by_index: dict[int, Tensor] = {}
+    for indexed_grads in grouped_grads.values():
+        scaled_group = torch._foreach_mul([grad for _, grad in indexed_grads], grad_loss)
+        for (index, _), scaled_grad in zip(indexed_grads, scaled_group):
+            scaled_by_index[index] = scaled_grad
+    return tuple(scaled_by_index[index] for index in range(len(grads)))
 
 
 class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
@@ -2088,13 +2082,9 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
                 if compact_predict is not None:
                     predict = compact_predict
                 else:
-                    # Derive predict: gather topk scores from indexer_scores → softmax.
-                    safe_indices = topk_indices_cmp.clamp(min=0).long()
-                    gathered_scores = torch.gather(indexer_scores, dim=2, index=safe_indices)
-                    gathered_scores = torch.where(
-                        topk_indices_cmp >= 0, gathered_scores, torch.finfo(torch.float32).min
+                    predict, _, _ = csa_indexer_loss_kernels.prepare_sparse_loss(
+                        indexer_scores, topk_indices_cmp
                     )
-                    predict = torch.softmax(gathered_scores, dim=-1)  # (b, sq, topk) fp32
 
                 target = _compute_attn_target(
                     q_attn_bshd,
@@ -2260,9 +2250,12 @@ class FusedCSAIndexerSparseAttnFunc(torch.autograd.Function):
         grad_kv_full = grad_kv_flat.reshape(skv, b, d)
 
         # ---- 2. Scale pre-computed indexer grads by grad_loss. -------------
-        grad_q_indexer = precomputed_grad_q_indexer * grad_loss
-        grad_k_indexer = precomputed_grad_k_indexer * grad_loss
-        grad_weights = precomputed_grad_weights * grad_loss
+        grad_q_indexer, grad_k_indexer, grad_weights = _scale_indexer_grads(
+            grad_loss,
+            precomputed_grad_q_indexer,
+            precomputed_grad_k_indexer,
+            precomputed_grad_weights,
+        )
 
         # Grads: query, kv_full, attn_sink, window_idxs, q_indexer, k_indexer,
         #   weights, indexer_topk, ratio, softmax_scale, indexer_softmax_scale,

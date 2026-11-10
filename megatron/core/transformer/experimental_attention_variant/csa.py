@@ -11,6 +11,7 @@ import torch.nn as nn
 from megatron.core.fp8_utils import get_fp8_disabled_context
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings import RotaryEmbedding, apply_rotary_pos_emb
+from megatron.core.ops.attention.csa import thd_layout_kernels
 from megatron.core.ops.attention.csa.fused_compressor import (
     grouped_compressor_prefixes,
     maybe_compress_thd_fused,
@@ -411,6 +412,8 @@ class CompressorInterface(Protocol):
         max_seqlen_q: int,
         compressed_group_ids: torch.Tensor,
         compressed_position_ids: torch.Tensor,
+        local_cu_seqlens: Optional[torch.Tensor] = None,
+        local_cu_seqlens_compressed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compress explicitly grouped packed tokens."""
         ...
@@ -654,6 +657,8 @@ class Compressor(MegatronModule):
         max_seqlen_q: int,
         compressed_group_ids: torch.Tensor,
         compressed_position_ids: torch.Tensor,
+        local_cu_seqlens: Optional[torch.Tensor] = None,
+        local_cu_seqlens_compressed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Pool fixed-capacity complete groups and their overlapping predecessors.
 
@@ -668,7 +673,10 @@ class Compressor(MegatronModule):
         ensure_params_ready([self.ape])
         compressed = None
         if self.use_fused_compressor:
-            local_cu, local_cuc = grouped_compressor_prefixes(compressed_group_ids, ratio)
+            if local_cu_seqlens is None or local_cu_seqlens_compressed is None:
+                local_cu, local_cuc = grouped_compressor_prefixes(compressed_group_ids, ratio)
+            else:
+                local_cu, local_cuc = local_cu_seqlens, local_cu_seqlens_compressed
             compressed = maybe_compress_thd_fused(
                 kv, score, self.ape, local_cu, local_cuc, total_comp,
                 ratio=ratio, head_dim=self.head_dim, coff=self.coff,
@@ -1653,10 +1661,13 @@ class CompressedSparseAttention(MegatronModule):
                 hidden_compact,
                 compressed_group_ids,
                 compressed_position_ids,
+                local_cu_seqlens,
+                local_cu_seqlens_compressed,
                 cu_seqlens_compressed,
                 seq_to_rank_row,
             ) = cp_utils.prepare_cp_compressor_input(
-                x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio
+                x, boundary_hidden, cu_seqlens, global_start, cp_size, ratio,
+                return_local_prefixes=True,
             )
 
             if indexer is not None:
@@ -1674,6 +1685,8 @@ class CompressedSparseAttention(MegatronModule):
                     max_seqlen_q=max_seqlen_q,
                     compressed_group_ids=compressed_group_ids,
                     compressed_position_ids=compressed_position_ids,
+                    local_cu_seqlens=local_cu_seqlens,
+                    local_cu_seqlens_compressed=local_cu_seqlens_compressed,
                 )
                 nvtx_range_pop("dsv4_cp_indexer_k_compressor")
                 # Build this edge before the independent attention
@@ -1700,6 +1713,8 @@ class CompressedSparseAttention(MegatronModule):
                 max_seqlen_q=max_seqlen_q,
                 compressed_group_ids=compressed_group_ids,
                 compressed_position_ids=compressed_position_ids,
+                local_cu_seqlens=local_cu_seqlens,
+                local_cu_seqlens_compressed=local_cu_seqlens_compressed,
             )
             nvtx_range_pop("dsv4_cp_attention_kv_compressor")
             if indexer is not None:
@@ -1833,7 +1848,11 @@ class CompressedSparseAttention(MegatronModule):
         # addresses the rank-major compressed buffers without kv_full_thd's
         # compressed base, while topk_idxs addresses final rows in kv_full_thd.
         # The same row scan also emits the CUDA-graph padding mask when needed.
-        build_indices = packed_layout.build_attention_indices
+        build_indices = (
+            thd_layout_kernels.build_attention_indices
+            if cu_seqlens.is_cuda and thd_layout_kernels._CUTE_AVAILABLE
+            else packed_layout.build_attention_indices
+        )
         topk_idxs, topk_length, indexer_topk_rank_major, q_padding_mask = build_indices(
             cu_seqlens,
             global_start,

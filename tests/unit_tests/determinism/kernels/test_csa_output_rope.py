@@ -1,6 +1,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Output-RoPE reconstruction, replay and shared-storage regression coverage."""
 
+import inspect
 import os
 import subprocess
 import sys
@@ -10,7 +11,9 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from megatron.core.fusions import fused_mla_yarn_rope_apply as mla_rope
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_out_of_place
+from megatron.core.ops.attention.csa import output_rope
 from megatron.core.ops.attention.csa.output_rope import (
     OutputRopeParams,
     undo_output_rope_for_backward,
@@ -21,6 +24,47 @@ from megatron.core.transformer.experimental_attention_variant.csa_utils import (
 from tests.unit_tests.determinism.kernels.harness import assert_replays_bit_exact, seeded
 
 _requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+
+
+@pytest.mark.skipif(not output_rope.HAVE_TRITON, reason="requires supported Triton")
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("undo", [False, True])
+def test_output_rope_launch_binds_shared_kernel_args(monkeypatch, packed, undo):
+    """Keep both raw output rotations compatible with the shared MLA kernel ABI."""
+    direction = "bwd" if undo else "fwd"
+    kernel = getattr(mla_rope, f"_mla_rope_{direction}_inplace_kernel")
+    signature = inspect.signature(kernel.fn)
+    launches = []
+
+    class BindLaunch:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                # Autotuning supplies BLOCK_H; bind every other argument against
+                # the production kernel instead of duplicating its signature.
+                bound = signature.bind(*args, BLOCK_H=1, **kwargs)
+                launches.append(bound.arguments)
+
+            return launch
+
+    monkeypatch.setattr(
+        output_rope, f"_autotuned_mla_rope_{direction}_inplace_kernel", BindLaunch()
+    )
+    value = torch.empty((4, 2, 8) if packed else (2, 2, 2, 8))
+    cos, sin = torch.ones(16, 4), torch.zeros(16, 4)
+    cu = torch.tensor([0, 8, 16], dtype=torch.int32) if packed else None
+    positions = torch.tensor([2, 3, 0, 1], dtype=torch.int64) if packed else None
+    rotate = output_rope.mla_rope_unapply_raw if undo else output_rope.mla_rope_apply_raw_
+    result = rotate(
+        value, cos, sin, 4, 4, cu_seqlens_q=cu, cp_rank=2, cp_size=4, position_ids=positions
+    )
+
+    assert result is value
+    (bound,) = launches
+    assert bound["cp_rank"] == 2
+    assert bound["cp_size"] == 4
+    assert bound["position_ids"] is positions
+    assert bound["thd_global_start"] == 0
+    assert bound["HAS_THD_GLOBAL_START"] is False
 
 
 @_requires_cuda

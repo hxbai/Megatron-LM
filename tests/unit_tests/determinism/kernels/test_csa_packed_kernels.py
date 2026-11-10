@@ -113,3 +113,16 @@ def test_cp_compact_indexer_layout_replays():
         return (*compact, cp_utils.pack_cp_compact_indexer_k(x, rows))
 
     assert_replays_bit_exact(run, (value,), backward=False, contention=True)
+
+
+def test_sparse_loss_postprocess_replays():
+    seeded()
+    scores = torch.randn(256, 128, device="cuda")
+    ids = torch.randint(-1, 128, (256, 64), device="cuda", dtype=torch.int32)
+    physical = ids + 128
+    padding = torch.arange(256, device="cuda") >= 250
+
+    def run(score, selected, mapped):
+        return csa_indexer_loss_kernels.prepare_sparse_loss(score, selected, padding, mapped)
+
+    assert_replays_bit_exact(run, (scores, ids, physical), backward=False, contention=True)

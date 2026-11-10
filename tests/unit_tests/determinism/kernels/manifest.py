@@ -116,7 +116,13 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Forward and KV/gate gradients replay bit-exactly. Atomic FP32 dAPE "
         "is nondeterministic; strict deterministic mode selects eager pooling.",
     ),
-
+    KernelEntry(
+        name="csa_cute_layout",
+        sources=("megatron/core/ops/attention/csa/thd_layout_kernels.py",),
+        tests=(K + "test_csa_compressor_backends.py",),
+        kind="cute",
+        notes="Injective compaction with non-atomic inverse-map gradient writes.",
+    ),
     KernelEntry(
         name="csa_output_rope_reconstruction",
         sources=("megatron/core/ops/attention/csa/output_rope.py",),
@@ -265,7 +271,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
     KernelEntry(
         name="fused_mla_yarn_rope",
         sources=("megatron/core/fusions/fused_mla_yarn_rope_apply.py",),
-        tests=(K + "test_fused_triton_kernels.py",),
+        tests=(K + "test_fused_triton_kernels.py", K + "test_csa_compressor_backends.py"),
         kind="triton",
         notes="Elementwise rotations under timing-based triton.autotune; fwd+bwd replay in sbhd and thd.",
     ),
@@ -1023,6 +1029,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
         name="csa_compact_indexer",
         sources=(
             "megatron/core/quantization/indexer_quantization.py",
+            "megatron/core/ops/attention/csa/thd_indexer_kernels.py",
             "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
         ),
         tests=(K + "test_csa_compact_indexer.py",),

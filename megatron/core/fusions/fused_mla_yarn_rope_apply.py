@@ -62,6 +62,34 @@ def _get_thd_token_idx(cu_seqlens, pid_m, seq_num, cp_rank, cp_size):
 
 
 @triton.jit
+def _get_contiguous_thd_token_idx(cu_seqlens, pid_m, seq_num, global_start):
+    """Map a row in a contiguous THD slice to its position within the packed sequence."""
+    global_row = pid_m.to(tl.int64) + global_start
+    seq_count = tl.full((), seq_num, dtype=tl.int32)
+
+    # Find the first sequence whose end offset is greater than global_row,
+    # equivalent to torch.bucketize(global_row, cu_seqlens[1:], right=True).
+    # This keeps the per-row lookup logarithmic for batches with many short
+    # packed sequences. Using an upper bound also skips zero-length sequences
+    # represented by duplicate prefix offsets.
+    low = tl.full((), 0, dtype=tl.int32)
+    high = seq_count
+    while low < high:
+        mid = (low + high) >> 1
+        go_left = global_row < tl.load(cu_seqlens + mid + 1).to(tl.int64)
+        low = tl.where(go_left, low, mid + 1)
+        high = tl.where(go_left, mid, high)
+
+    in_sequence = low < seq_count
+    seq_start = tl.load(cu_seqlens + low, mask=in_sequence, other=0).to(tl.int64)
+    in_sequence = in_sequence & (global_row >= seq_start)
+    # Boundary and CUDA-graph padding rows outside every packed sequence use
+    # position zero so COS/SIN loads remain in bounds. Those rows are masked by
+    # their downstream consumers.
+    return tl.where(in_sequence, global_row - seq_start, 0)
+
+
+@triton.jit
 def _mla_rope_fwd_inplace_kernel(
     Q,
     COS,
@@ -73,6 +101,7 @@ def _mla_rope_fwd_inplace_kernel(
     seq_num,
     cu_seqlens_q,
     position_ids,
+    thd_global_start,
     stride_x_seq,
     stride_x_nheads,
     stride_cos_seq,
@@ -81,6 +110,7 @@ def _mla_rope_fwd_inplace_kernel(
     cp_size,
     INVERSE: tl.constexpr,
     REMOVE_INTERLEAVING: tl.constexpr,
+    HAS_THD_GLOBAL_START: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     """
@@ -103,6 +133,8 @@ def _mla_rope_fwd_inplace_kernel(
         token_idx = tl.load(position_ids + pid_m)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
+    elif HAS_THD_GLOBAL_START:
+        token_idx = _get_contiguous_thd_token_idx(cu_seqlens_q, pid_m, seq_num, thd_global_start)
     else:
         token_idx = _get_thd_token_idx(cu_seqlens_q, pid_m, seq_num, cp_rank, cp_size)
 
@@ -181,6 +213,7 @@ def _mla_rope_bwd_inplace_kernel(
     seq_num,
     cu_seqlens_q,
     position_ids,
+    thd_global_start,
     stride_x_seq,
     stride_x_nheads,
     stride_cos_seq,
@@ -189,6 +222,7 @@ def _mla_rope_bwd_inplace_kernel(
     cp_size,
     INVERSE: tl.constexpr,
     REMOVE_INTERLEAVING: tl.constexpr,
+    HAS_THD_GLOBAL_START: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     """
@@ -209,6 +243,8 @@ def _mla_rope_bwd_inplace_kernel(
         token_idx = tl.load(position_ids + pid_m)
     elif cu_seqlens_q is None:
         token_idx = pid_m // batch_size
+    elif HAS_THD_GLOBAL_START:
+        token_idx = _get_contiguous_thd_token_idx(cu_seqlens_q, pid_m, seq_num, thd_global_start)
     else:
         token_idx = _get_thd_token_idx(cu_seqlens_q, pid_m, seq_num, cp_rank, cp_size)
 
@@ -293,6 +329,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
         inverse=False,
         remove_interleaving=False,
         position_ids=None,
+        thd_global_start=None,
     ):
         """
         Forward function for _FusedMLARoPEInplace.
@@ -305,6 +342,8 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             rotary_interleaved: whether to apply RoPE interleaved, only supports False for now
             inverse: if True, negate sin inside the kernel to apply the inverse rotation
         """
+        has_thd_global_start = thd_global_start is not None
+        thd_global_start = 0 if thd_global_start is None else int(thd_global_start)
         assert not rotary_interleaved
         max_seqlen = None
         batch_size = None
@@ -339,6 +378,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             seq_num,
             cu_seqlens_q,
             position_ids,
+            thd_global_start,
             q.stride(0),
             q.stride(1),
             cos.stride(0),
@@ -347,9 +387,12 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             cp_size,
             INVERSE=inverse,
             REMOVE_INTERLEAVING=remove_interleaving,
+            HAS_THD_GLOBAL_START=has_thd_global_start,
         )
         ctx.save_for_backward(cos, sin, *(() if position_ids is None else (position_ids,)))
         ctx.has_position_ids = position_ids is not None
+        ctx.has_thd_global_start = has_thd_global_start
+        ctx.thd_global_start = thd_global_start
         ctx.nope_dim = nope_dim
         ctx.emb_dim = emb_dim
         ctx.cu_seqlens_q = cu_seqlens_q
@@ -385,7 +428,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             total_seqlen = grad.shape[0]
         else:
             seq_num = len(ctx.cu_seqlens_q) - 1
-            if ctx.has_position_ids:
+            if ctx.has_position_ids or ctx.has_thd_global_start:
                 grad = grad.contiguous()
             total_seqlen, nheads, headdim = grad.shape
         assert grad.stride(-1) == 1
@@ -402,6 +445,7 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             seq_num,
             ctx.cu_seqlens_q,
             position_ids,
+            ctx.thd_global_start,
             grad.stride(0),
             grad.stride(1),
             cos.stride(0),
@@ -410,10 +454,11 @@ class _FusedMLARoPEInplace(torch.autograd.Function):
             ctx.cp_size,
             INVERSE=ctx.inverse,
             REMOVE_INTERLEAVING=ctx.remove_interleaving,
+            HAS_THD_GLOBAL_START=ctx.has_thd_global_start,
         )
         if ctx.cu_seqlens_q is None:
             grad = grad.view(max_seqlen, batch_size, nheads, headdim)
-        return grad, None, None, None, None, None, None, None, None, None, None, None
+        return grad, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 def fused_mla_rope_inplace(
@@ -429,6 +474,7 @@ def fused_mla_rope_inplace(
     inverse: bool = False,
     remove_interleaving: bool = False,
     position_ids: Optional[torch.Tensor] = None,
+    thd_global_start: Optional[int] = None,
 ) -> torch.Tensor:
     """
     Fused RoPE applied inplace to the trailing emb_dim elements of a tensor,
@@ -456,6 +502,13 @@ def fused_mla_rope_inplace(
     Returns:
         t: inplace modified input tensor
     """
+    if thd_global_start is not None:
+        if cu_seqlens_q is None:
+            raise ValueError("thd_global_start requires cu_seqlens_q.")
+        if position_ids is not None:
+            raise ValueError("thd_global_start and position_ids are mutually exclusive.")
+        if cp_rank != 0 or cp_size != 1:
+            raise ValueError("thd_global_start cannot be combined with zigzag CP mapping.")
     return _FusedMLARoPEInplace.apply(
         t,
         cos,
@@ -469,6 +522,7 @@ def fused_mla_rope_inplace(
         inverse,
         remove_interleaving,
         position_ids,
+        thd_global_start,
     )
 
 
@@ -485,6 +539,7 @@ def fused_mla_rope_out_of_place(
     inverse: bool = False,
     remove_interleaving: bool = False,
     position_ids: Optional[torch.Tensor] = None,
+    thd_global_start: Optional[int] = None,
 ) -> torch.Tensor:
     """Apply the fused RoPE kernel without modifying the input tensor.
 
@@ -505,6 +560,7 @@ def fused_mla_rope_out_of_place(
         inverse=inverse,
         remove_interleaving=remove_interleaving,
         position_ids=position_ids,
+        thd_global_start=thd_global_start,
     )
 
 

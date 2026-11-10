@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 # The compute capability the frontend kernels are validated for (its ``check_support``
 # raises on anything else); the dispatch pre-filters so other devices keep eager
 # silently. Mirrors ``cudnn.csa.compressor``'s envelope — widen together with it.
-_SUPPORTED_COMPUTE_CAPABILITY = (10, 0)
+_MINIMUM_COMPUTE_CAPABILITY_MAJOR = 10
 
 # Mirrors ``cudnn.csa.compressor``'s validated envelope: ``ratio in {4, 128}`` x
 # ``coff in {1, 2}``. ``Compressor`` currently only produces (4, 2) and (128, 1) --
@@ -91,7 +91,7 @@ def fused_compressor_available(device: Optional[torch.device] = None) -> bool:
         return False
     supported = _DEVICE_SUPPORTED_CACHE.get(index)
     if supported is None:
-        supported = torch.cuda.get_device_capability(index) == _SUPPORTED_COMPUTE_CAPABILITY
+        supported = torch.cuda.get_device_capability(index)[0] >= _MINIMUM_COMPUTE_CAPABILITY_MAJOR
         _DEVICE_SUPPORTED_CACHE[index] = supported
     if not supported:
         return False

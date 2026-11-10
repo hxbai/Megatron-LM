@@ -9,6 +9,8 @@ import torch.distributed as dist
 
 from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inplace
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
+from megatron.core.ops.attention.csa import thd_layout_kernels
+from megatron.core.ops.attention.csa.fused_compressor import grouped_compressor_prefixes
 
 from . import packed_layout
 from .fused_sparse_attention import (
@@ -67,7 +69,7 @@ def apply_thd_cp_local_rope_fused(
         cu_seqlens_q=cu_seqlens_padded,
         inverse=inverse,
         remove_interleaving=True,
-        position_ids=_thd_cp_position_ids(cu_seqlens_padded, global_start, x.shape[0]),
+        thd_global_start=global_start,
     )
     if squeezed_batch:
         return output.unsqueeze(1)
@@ -200,7 +202,9 @@ def prepare_cp_compressor_input(
     global_start: int,
     cp_size: int,
     ratio: int,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    *,
+    return_local_prefixes: bool = False,
+) -> Tuple[torch.Tensor, ...]:
     """Build fixed-capacity compressor input for this rank's token block.
 
     Returns:
@@ -226,9 +230,20 @@ def prepare_cp_compressor_input(
     group_alignment = 32 // math.gcd(32, ratio)
     c_cap = max(1, (l_local + d_comp) // ratio)
     c_cap = ((c_cap + group_alignment - 1) // group_alignment) * group_alignment
-    return packed_layout.compact_compressor_input(
+    if hidden_local.is_cuda and thd_layout_kernels._CUTE_AVAILABLE:
+        result = thd_layout_kernels.CompressorInputCompact.apply(
+            hidden_local, boundary_hidden, cu_seqlens, global_start, ratio, d_comp, c_cap, cp_size
+        )
+        if return_local_prefixes:
+            return result
+        return result[0], result[1], result[2], result[5], result[6]
+    result = packed_layout.compact_compressor_input(
         hidden_local, boundary_hidden, cu_seqlens, global_start, ratio, d_comp, c_cap, cp_size
     )
+    if not return_local_prefixes:
+        return result
+    local_cu, local_cuc = grouped_compressor_prefixes(result[1], ratio)
+    return result[:3] + (local_cu, local_cuc) + result[3:]
 
 
 @torch.compile

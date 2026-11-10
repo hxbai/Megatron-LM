@@ -7,6 +7,8 @@ sequence-length dependent host synchronization is needed in the forward path.
 
 import torch
 
+from megatron.core.ops.attention.csa import thd_indexer_kernels
+
 
 def _prefix(lengths):
     return torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
@@ -194,20 +196,9 @@ def build_seq_lens(
     q_causal_offsets: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Build each query row's visible compressed-key count, including its CP offset."""
-    if ratio <= 0:
-        raise ValueError("ratio must be positive")
-    row_idx = torch.arange(total_q, device=cu_seqlens_q.device, dtype=torch.int32)
-    row_batch_ids = (torch.bucketize(row_idx, cu_seqlens_q, right=True) - 1).clamp(
-        max=cu_seqlens_q.shape[0] - 2
+    return thd_indexer_kernels.build_seq_lens(
+        cu_seqlens_q, cu_seqlens_kv, total_q, ratio, q_causal_offsets
     )
-    row_valid = row_idx < cu_seqlens_q[-1]
-    pos_in_seq = row_idx - cu_seqlens_q[row_batch_ids]
-    if q_causal_offsets is not None:
-        pos_in_seq = pos_in_seq + q_causal_offsets[row_batch_ids]
-    pos_in_seq = torch.where(row_valid, pos_in_seq, torch.zeros_like(pos_in_seq))
-    seqlen_kv_per_row = (cu_seqlens_kv[1:] - cu_seqlens_kv[:-1])[row_batch_ids]
-    seq_lens = ((pos_in_seq + 1) // ratio).clamp(max=seqlen_kv_per_row).to(torch.int32).contiguous()
-    return torch.where(row_valid, seq_lens, torch.zeros_like(seq_lens))
 
 
 def _sanitize_topk(
@@ -248,5 +239,4 @@ _compiled_sanitize_topk = torch.compile(_sanitize_topk, fullgraph=True)
 
 def sanitize_topk(candidate_indices, scores, seq_lens, output_width=None):
     """Sanitize selected keys with fused CUDA masks/gathers or the CPU reference path."""
-    implementation = _compiled_sanitize_topk if scores.is_cuda else _sanitize_topk
-    return implementation(candidate_indices, scores, seq_lens, output_width)
+    return thd_indexer_kernels.sanitize_topk(candidate_indices, scores, seq_lens, output_width)
