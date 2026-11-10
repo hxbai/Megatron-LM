@@ -807,3 +807,99 @@ def test_real_fused_sbhd_forward_backward_matches_native_reference(num_heads):
     torch.testing.assert_close(
         sink_fused.grad.float(), sink_native.grad.float(), rtol=5e-2, atol=5e-2
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_compact_indexer_bf16_returns_softmax_without_dense_scores(monkeypatch):
+    query = torch.randn(8, 2, 4, 64, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(3, 2, 64, dtype=torch.bfloat16, device="cuda")
+    weights = torch.full((8, 2, 4), 8.0, dtype=torch.bfloat16, device="cuda")
+    selected = torch.full((2, 8, 5), -1, dtype=torch.int32, device="cuda")
+    selected[..., :2] = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    predict = torch.zeros_like(selected, dtype=torch.float32)
+    predict[..., :2] = 0.5
+    fake_dsa = SimpleNamespace(
+        indexer_forward_top_k_wrapper=MagicMock(
+            return_value={"indices": selected, "logits": predict, "softmax": predict}
+        ),
+        indexer_forward_wrapper=MagicMock(side_effect=AssertionError("allocated dense scores")),
+    )
+    monkeypatch.setattr(fused_csa, "_DSA", fake_dsa)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    actual, lengths, actual_predict = fused_csa.indexer_topk(
+        query,
+        key,
+        weights,
+        topk=5,
+        indexer_softmax_scale=0.125,
+        deterministic=True,
+        return_softmax=True,
+    )
+    assert torch.equal(actual, selected)
+    assert torch.all(lengths == 2)
+    assert actual_predict is predict
+    call = fake_dsa.indexer_forward_top_k_wrapper.call_args
+    assert torch.equal(call.args[2], torch.ones((2, 8, 4), dtype=weights.dtype, device="cuda"))
+    assert call.kwargs["deterministic"] is True
+    assert call.kwargs["return_softmax"] is True
+    assert call.kwargs["precision"] == "bf16"
+
+
+def test_mxfp8_requires_compact_and_never_falls_back(monkeypatch):
+    q = torch.zeros(1, 4, 64, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 2, 128, dtype=torch.bfloat16)
+    weights = torch.zeros(1, 4, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="requires the compact"):
+        fused_csa._indexer_topk_core(q, k, weights, 2, precision="mxfp8")
+    monkeypatch.setattr(fused_csa, "_DSA", SimpleNamespace(indexer_forward_top_k_wrapper=None))
+    with pytest.raises(RuntimeError, match="MXFP8 compact indexer requires"):
+        fused_csa._indexer_topk_core(q, k, weights, 2, precision="mxfp8", use_compact=True)
+
+
+def test_mxfp8_training_rejects_dense_indexer_loss_before_kernel_dispatch():
+    q = torch.zeros(4, 1, 64, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 1, 128, dtype=torch.bfloat16)
+    weights = torch.ones(4, 1, 64, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="only sparse indexer loss"):
+        fused_csa.fused_csa_indexer_sparse_attn(
+            q,
+            k,
+            torch.zeros(64),
+            torch.zeros(1, 4, 1, dtype=torch.int32),
+            q,
+            k,
+            weights,
+            1,
+            4,
+            1.0,
+            loss_coeff=1.0,
+            sparse_loss=False,
+            indexer_precision="mxfp8",
+        )
+
+
+def test_compact_thd_layout_inserts_invisible_rows_and_preserves_keys():
+    cu_q = torch.tensor([0, 7, 12, 16], dtype=torch.int32)
+    cu_k = torch.tensor([0, 1, 2], dtype=torch.int32)
+    compact_cu, row_map = fused_csa.build_thd_compact_k_layout(cu_q, cu_k, 4, ratio=4)
+    assert torch.equal(compact_cu, torch.tensor([0, 3, 5, 6], dtype=torch.int32))
+    assert torch.equal(row_map, torch.tensor([0, 4, 4, 1, 4, 4]))
+    keys = torch.arange(8, dtype=torch.float32).reshape(4, 2)
+    packed = fused_csa.pack_thd_compact_k.__wrapped__(keys, row_map)
+    assert torch.equal(packed[0], keys[0])
+    assert torch.equal(packed[3], keys[1])
+    assert torch.count_nonzero(packed[[1, 2, 4, 5]]) == 0
+
+
+def test_compact_capture_requires_eager_workspace(monkeypatch):
+    q = torch.zeros(1, 4, 2, 16, dtype=torch.bfloat16)
+    k = torch.zeros(1, 2, 16, dtype=torch.bfloat16)
+    weights = torch.zeros(1, 4, 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        fused_csa, "_DSA", SimpleNamespace(indexer_forward_top_k_wrapper=MagicMock())
+    )
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *_args: (10, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(ValueError, match="requires a preallocated compact_workspace"):
+        fused_csa._indexer_topk_core(q, k, weights, 2, use_compact=True)

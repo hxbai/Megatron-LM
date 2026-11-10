@@ -11,7 +11,14 @@ from megatron.core.fusions.fused_mla_yarn_rope_apply import fused_mla_rope_inpla
 from megatron.core.models.common.embeddings.rope_utils import _apply_rotary_pos_emb_bshd
 
 from . import packed_layout
+from .fused_sparse_attention import (
+    THDCompactIndexerWorkspace,
+    build_thd_compact_k_layout,
+    pack_thd_compact_k,
+)
 from .packed_sparse_attention import indexer_topk
+
+CPIndexerLayout = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _thd_cp_position_ids(
@@ -257,6 +264,27 @@ def build_cp_indexer_layout(
     return cu_q_topk, cu_k_topk, q_causal_offsets
 
 
+def build_cp_compact_indexer_layout(
+    logical_layout: CPIndexerLayout,
+    cu_seqlens_compressed: torch.Tensor,
+    total_k_rows: int,
+    ratio: int,
+) -> Tuple[CPIndexerLayout, torch.Tensor]:
+    """Pad each THD K segment with an invisible row for compact Top-K."""
+    cu_q_topk, _, q_causal_offsets = logical_layout
+    cu_k_topk, source_row_map = build_thd_compact_k_layout(
+        cu_q_topk, cu_seqlens_compressed, total_k_rows, ratio
+    )
+    return (cu_q_topk, cu_k_topk, q_causal_offsets), source_row_map
+
+
+def pack_cp_compact_indexer_k(
+    k_indexer_seq_major: torch.Tensor, source_row_map: torch.Tensor
+) -> torch.Tensor:
+    """Insert zero-valued, causally invisible K rows for compact THD."""
+    return pack_thd_compact_k(k_indexer_seq_major, source_row_map)
+
+
 def compute_cp_indexer_topk(
     q_indexer_local: torch.Tensor,
     weights_indexer_local: torch.Tensor,
@@ -268,11 +296,18 @@ def compute_cp_indexer_topk(
     topk_width: int,
     indexer_softmax_scale: float,
     max_seqlen_q: int,
+    deterministic: bool = False,
+    precision: str = "bf16",
+    compact_workspace: Optional[THDCompactIndexerWorkspace] = None,
+    return_softmax: bool = False,
+    indexer_layout: Optional[CPIndexerLayout] = None,
+    logical_indexer_layout: Optional[CPIndexerLayout] = None,
+    workspace_provider=None,
 ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
     """Return local top-k and its local-Q/full-K packed layout."""
     topk_width = int(topk_width)
     if topk_width == 0 or k_indexer_seq_major.shape[0] == 0:
-        return None, None
+        return (None, None, None) if return_softmax else (None, None)
     max_seqlen_kv = int(max_seqlen_q) // int(ratio)
 
     global_start = int(global_start)
@@ -283,17 +318,41 @@ def compute_cp_indexer_topk(
             f"{l_local}, got {weights_indexer_local.shape[0]}."
         )
 
-    cu_q_topk, cu_k_topk, q_causal_offsets = build_cp_indexer_layout(
-        cu_seqlens_q, cu_seqlens_compressed, global_start, l_local, k_indexer_seq_major.shape[0]
-    )
+    if logical_indexer_layout is None:
+        logical_indexer_layout = build_cp_indexer_layout(
+            cu_seqlens_q, cu_seqlens_compressed, global_start, l_local, k_indexer_seq_major.shape[0]
+        )
+    if indexer_layout is None:
+        indexer_layout, source_row_map = build_cp_compact_indexer_layout(
+            logical_indexer_layout, cu_seqlens_compressed, k_indexer_seq_major.shape[0], ratio
+        )
+        k_indexer_seq_major = pack_cp_compact_indexer_k(k_indexer_seq_major, source_row_map)
+    cu_q_topk, cu_k_topk, q_causal_offsets = indexer_layout
 
     if max_seqlen_kv == 0:
         topk = torch.full(
             (l_local, topk_width), -1, device=q_indexer_local.device, dtype=torch.int32
         )
-        return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
+        return (
+            (topk, logical_indexer_layout, None)
+            if return_softmax
+            else (topk, logical_indexer_layout)
+        )
 
-    topk, _ = indexer_topk(
+    if compact_workspace is None and workspace_provider is not None:
+        compact_workspace = workspace_provider(
+            q_indexer_local,
+            k_indexer_seq_major,
+            topk=topk_width,
+            ratio=ratio,
+            cu_seqlens_q=cu_q_topk,
+            cu_seqlens_k=cu_k_topk,
+            max_seqlen_q=int(max_seqlen_q),
+            max_seqlen_k=int(max_seqlen_kv) + 2,
+            q_causal_offsets=q_causal_offsets,
+            return_softmax=return_softmax,
+        )
+    topk_result = indexer_topk(
         q_indexer_local,
         k_indexer_seq_major,
         weights_indexer_local,
@@ -303,10 +362,18 @@ def compute_cp_indexer_topk(
         cu_seqlens_q=cu_q_topk,
         cu_seqlens_kv=cu_k_topk,
         max_seqlen_q=int(max_seqlen_q),
-        max_seqlen_kv=int(max_seqlen_kv),
+        max_seqlen_kv=int(max_seqlen_kv) + 2,
         q_causal_offsets=q_causal_offsets,
+        compact_workspace=compact_workspace,
+        precision=precision,
+        deterministic=deterministic,
+        return_softmax=return_softmax,
     )
-    return topk, (cu_q_topk, cu_k_topk, q_causal_offsets)
+    if return_softmax:
+        topk, _, compact_predict = topk_result
+        return topk, logical_indexer_layout, compact_predict
+    topk, _ = topk_result
+    return topk, logical_indexer_layout
 
 
 def validate_packed_inputs(packed_seq_params, config, cp_group):

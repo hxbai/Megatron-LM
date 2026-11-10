@@ -98,3 +98,18 @@ def test_async_context_parallel_collectives_replay():
         assert_replays_bit_exact(reduce, (global_grad,), backward=False, contention=True)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_cp_compact_indexer_layout_replays():
+    """Invisible padding retains logical compressed row IDs across CP shards."""
+    seeded()
+    cu_q = torch.tensor([0, 65, 128, 256], device="cuda", dtype=torch.int32)
+    cu_k = torch.tensor([0, 16, 31, 63], device="cuda", dtype=torch.int32)
+    value = torch.randn(64, 128, device="cuda", dtype=torch.bfloat16)
+
+    def run(x):
+        logical = cp_utils.build_cp_indexer_layout(cu_q, cu_k, 128, 128, x.shape[0])
+        compact, rows = cp_utils.build_cp_compact_indexer_layout(logical, cu_k, x.shape[0], 4)
+        return (*compact, cp_utils.pack_cp_compact_indexer_k(x, rows))
+
+    assert_replays_bit_exact(run, (value,), backward=False, contention=True)

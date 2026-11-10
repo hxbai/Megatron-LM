@@ -34,10 +34,16 @@ from megatron.core.utils import ensure_params_ready, nvtx_range_pop, nvtx_range_
 
 from .csa_utils import cp_utils, packed_layout
 from .csa_utils.fused_sparse_attention import (
+    BSHDCompactIndexerWorkspace,
+    THDCompactIndexerWorkspace,
+    bshd_compact_indexer_available,
     build_flat_topk_idxs,
     csa_sparse_attn,
     fused_csa_indexer_sparse_attn,
     indexer_topk,
+    prepare_bshd_compact_indexer_workspace,
+    prepare_thd_compact_indexer_workspace,
+    thd_compact_indexer_available,
 )
 from .csa_utils.packed_sparse_attention import FusedCSAIndexerSparseAttnFromTopkFunc
 from .csa_utils.packed_sparse_attention import csa_sparse_attn as packed_csa_sparse_attn
@@ -1064,6 +1070,160 @@ class CompressedSparseAttention(MegatronModule):
         else:
             self.indexer = None
 
+        # Keep each warmed-up graph geometry alive for the module lifetime.
+        self._bshd_compact_indexer_workspaces: list[BSHDCompactIndexerWorkspace] = []
+        self._active_bshd_compact_indexer_workspace = None
+        self._thd_compact_indexer_workspaces: list[THDCompactIndexerWorkspace] = []
+        self._active_thd_compact_indexer_workspace = None
+
+    def _get_bshd_compact_indexer_workspace(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        topk: int,
+        ratio: int,
+        return_softmax: bool = False,
+    ) -> BSHDCompactIndexerWorkspace | None:
+        """Return persistent compact storage for a warmed-up BSHD geometry.
+
+        ``q`` and ``k`` arrive in the public SBHD/SBD layouts. Workspace
+        metadata records the BSHD/BSD shapes produced inside the fused
+        wrapper, avoiding an extra permutation during graph capture.
+        """
+        precision = self.config.dsa_indexer_precision
+        if self.config.cuda_graph_impl == "none" or not bshd_compact_indexer_available(
+            q, k, precision
+        ):
+            return None
+        if q.ndim != 4 or k.ndim != 3:
+            raise ValueError("BSHD compact workspace expects SBHD q and SBD k inputs")
+
+        q_shape = (q.shape[1], q.shape[0], q.shape[2], q.shape[3])
+        k_shape = (k.shape[1], k.shape[0], k.shape[2])
+        match_kwargs = dict(
+            q_shape=q_shape,
+            k_shape=k_shape,
+            device=q.device,
+            topk=topk,
+            ratio=ratio,
+            return_softmax=return_softmax,
+            precision=precision,
+        )
+        capturing = torch.cuda.is_current_stream_capturing()
+        workspace = self._active_bshd_compact_indexer_workspace
+        if capturing:
+            if workspace is not None and workspace.matches_shape(**match_kwargs):
+                return workspace
+            raise ValueError(
+                "BSHD compact CUDA graph capture requires an eagerly prepared compact "
+                "workspace for the active static geometry. Run eager warmup before capture."
+            )
+
+        for workspace in self._bshd_compact_indexer_workspaces:
+            if workspace.matches_shape(**match_kwargs):
+                self._active_bshd_compact_indexer_workspace = workspace
+                return workspace
+
+        q_bshd = q.permute(1, 0, 2, 3).contiguous()
+        k_bsd = k.permute(1, 0, 2).contiguous()
+        workspace = prepare_bshd_compact_indexer_workspace(
+            q_bshd,
+            k_bsd,
+            topk=topk,
+            ratio=ratio,
+            return_softmax=return_softmax,
+            precision=precision,
+        )
+        self._active_bshd_compact_indexer_workspace = workspace
+        if workspace is not None:
+            self._bshd_compact_indexer_workspaces.append(workspace)
+        return workspace
+
+    def _get_thd_compact_indexer_workspace(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        topk: int,
+        ratio: int,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        q_causal_offsets: torch.Tensor | None = None,
+        return_softmax: bool = False,
+    ) -> THDCompactIndexerWorkspace | None:
+        """Return persistent compact storage for a warmed-up THD graph geometry.
+
+        Workspace sizing synchronizes with the host, so it is performed only
+        during eager CUDA-graph warmup. Capture reuses the active workspace;
+        when warmup was skipped or static shapes changed, capture must fail
+        clearly. Unsupported devices/frontends retain the non-compact path.
+        """
+        precision = self.config.dsa_indexer_precision
+        if self.config.cuda_graph_impl == "none" or not thd_compact_indexer_available(
+            q, k, precision
+        ):
+            return None
+
+        capturing = torch.cuda.is_current_stream_capturing()
+        workspace = self._active_thd_compact_indexer_workspace
+        if capturing:
+            if workspace is not None and workspace.matches(
+                q=q,
+                k=k,
+                topk=topk,
+                ratio=ratio,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                q_causal_offsets=q_causal_offsets,
+                return_softmax=return_softmax,
+                precision=precision,
+            ):
+                return workspace
+            raise ValueError(
+                "THD compact CUDA graph capture requires an eagerly prepared compact "
+                "workspace for the active packed geometry. Run eager warmup before capture."
+            )
+
+        for workspace in self._thd_compact_indexer_workspaces:
+            if workspace.matches(
+                q=q,
+                k=k,
+                topk=topk,
+                ratio=ratio,
+                cu_seqlens_q=cu_seqlens_q,
+                cu_seqlens_k=cu_seqlens_k,
+                max_seqlen_q=max_seqlen_q,
+                max_seqlen_k=max_seqlen_k,
+                q_causal_offsets=q_causal_offsets,
+                return_softmax=return_softmax,
+                precision=precision,
+            ):
+                self._active_thd_compact_indexer_workspace = workspace
+                return workspace
+
+        workspace = prepare_thd_compact_indexer_workspace(
+            q,
+            k,
+            topk=topk,
+            ratio=ratio,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            q_causal_offsets=q_causal_offsets,
+            return_softmax=return_softmax,
+            precision=precision,
+        )
+        self._active_thd_compact_indexer_workspace = workspace
+        if workspace is not None:
+            self._thd_compact_indexer_workspaces.append(workspace)
+        return workspace
+
     def backward_dw(self):
         """Compute deferred gradients for the optional compressor and indexer projections."""
         if self.compressor is not None:
@@ -1110,6 +1270,13 @@ class CompressedSparseAttention(MegatronModule):
             nvtx_range_pop("compressed_indices")
 
             indexer_loss_coeff = self.config.dsa_indexer_loss_coeff or 0.0
+            compact_workspace = self._get_bshd_compact_indexer_workspace(
+                q_indexer,
+                k_indexer,
+                topk=self.indexer.index_topk,
+                ratio=self.compress_ratio,
+                return_softmax=indexer_loss_coeff > 0 and self.config.dsa_indexer_use_sparse_loss,
+            )
             nvtx_range_push("sparse_attn_kernel")
             output, indexer_loss = fused_csa_indexer_sparse_attn(
                 query,
@@ -1128,6 +1295,9 @@ class CompressedSparseAttention(MegatronModule):
                 kv_offset=compressed_offset,
                 calculate_per_token_loss=self.config.calculate_per_token_loss,
                 out_rope=out_rope,
+                compact_workspace=compact_workspace,
+                indexer_precision=self.config.dsa_indexer_precision,
+                deterministic=self.config.deterministic_mode,
             )
             nvtx_range_pop("sparse_attn_kernel")
 
@@ -1142,6 +1312,9 @@ class CompressedSparseAttention(MegatronModule):
             q_indexer, k_indexer, indexer_weights = self.indexer.forward_before_topk(
                 x.detach(), qr.detach()
             )
+            compact_workspace = self._get_bshd_compact_indexer_workspace(
+                q_indexer, k_indexer, topk=self.indexer.index_topk, ratio=self.compress_ratio
+            )
             compressed_indices, _ = indexer_topk(
                 q_indexer,
                 k_indexer,
@@ -1149,6 +1322,9 @@ class CompressedSparseAttention(MegatronModule):
                 self.indexer.index_topk,
                 self.compress_ratio,
                 indexer_softmax_scale=self.indexer.softmax_scale,
+                compact_workspace=compact_workspace,
+                precision=self.config.dsa_indexer_precision,
+                deterministic=self.config.deterministic_mode,
             )
             compressed_indices = torch.where(
                 compressed_indices >= 0, compressed_indices + compressed_offset, -1
@@ -1449,6 +1625,7 @@ class CompressedSparseAttention(MegatronModule):
             and "mla_up_proj" in (self.config.recompute_modules or [])
         )
         sparse_indexer_loss = self.config.dsa_indexer_use_sparse_loss
+        compact_predict = None
         local_k_indexer_grad_edge = None
         indexer_k_rs_state = None
         local_compressed_kv_grad_edge = None
@@ -1577,7 +1754,7 @@ class CompressedSparseAttention(MegatronModule):
                 k_indexer_seq_major = torch.index_select(
                     k_indexer_rank_major, 0, seq_to_rank_row.clamp_min(0)
                 )
-                compressed_topk, indexer_layout = cp_utils.compute_cp_indexer_topk(
+                indexer_result = cp_utils.compute_cp_indexer_topk(
                     q_indexer_cp,
                     weights_indexer_cp,
                     k_indexer_seq_major,
@@ -1588,7 +1765,15 @@ class CompressedSparseAttention(MegatronModule):
                     indexer.index_topk,
                     indexer.softmax_scale,
                     max_seqlen_q=max_seqlen_q,
+                    precision=self.config.dsa_indexer_precision,
+                    deterministic=self.config.deterministic_mode,
+                    workspace_provider=self._get_thd_compact_indexer_workspace,
+                    return_softmax=training_with_grad
+                    and indexer_loss_coeff > 0
+                    and sparse_indexer_loss,
                 )
+                compressed_topk, indexer_layout = indexer_result[:2]
+                compact_predict = indexer_result[2] if len(indexer_result) == 3 else None
                 nvtx_range_pop("dsv4_cp_indexer_topk")
 
                 nvtx_range_push("dsv4_cp_attention_kv_all_gather_wait")
@@ -1697,6 +1882,7 @@ class CompressedSparseAttention(MegatronModule):
                 self.window_size,
                 kv_reconstruction_parts,
                 out_rope,
+                compact_predict,
             )
             DSAIndexerLossLoggingHelper.save_loss_to_tracker(
                 loss=indexer_loss,

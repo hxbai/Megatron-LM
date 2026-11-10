@@ -316,6 +316,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
         logical_window_width: int,
         kv_reconstruction_parts: Tuple[Tensor, Tensor, Tensor] | None,
         out_rope: Optional[OutputRopeParams] = None,
+        compact_predict: Optional[Tensor] = None,
     ) -> Tuple[Tensor, Tensor]:
         """Run packed attention with positive indexer loss and deferred CP reductions."""
         if loss_coeff <= 0:
@@ -370,9 +371,19 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             q_bshd, k_bsd, w_bsh, topk_bst = _thd_to_fake_bshd(
                 q_indexer, k_indexer, weights_scaled, indexer_topk_idxs_for_loss
             )
-            predict = _DSA.sparse_indexer_score_recompute_wrapper(
-                q_bshd, k_bsd, w_bsh, topk_bst, qhead_per_kv_head=idx_nh, topk_indices_global=True
-            )["predict"].squeeze(0)
+            if compact_predict is None:
+                predict = _DSA.sparse_indexer_score_recompute_wrapper(
+                    q_bshd,
+                    k_bsd,
+                    w_bsh,
+                    topk_bst,
+                    qhead_per_kv_head=idx_nh,
+                    topk_indices_global=True,
+                )["predict"].squeeze(0)
+            else:
+                predict = compact_predict
+                if q_padding_mask is not None:
+                    predict = predict.masked_fill(q_padding_mask.unsqueeze(-1), 0)
             target = _compute_attn_target(
                 query.detach(),
                 compressed_kv.detach(),
@@ -698,6 +709,7 @@ class FusedCSAIndexerSparseAttnFromTopkFunc(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )[: ctx.num_forward_inputs]
 
 
@@ -714,33 +726,34 @@ def indexer_topk(
     max_seqlen_q,
     max_seqlen_kv,
     q_causal_offsets=None,
+    compact_workspace=None,
+    precision="bf16",
+    deterministic=False,
+    return_softmax=False,
 ):
-    """Select packed BF16 indexer keys with ratio-causal offsets and sanitized padding."""
-    _ensure_dsa_namespace()
-    w = (weights.float() * indexer_softmax_scale).to(weights.dtype)
+    """Select packed keys with compact BF16/MXFP8 or dense BF16 fallback."""
     if max_seqlen_kv == 0 or k.shape[0] == 0:
-        return torch.full((q.shape[0], topk), -1, device=q.device, dtype=torch.int32), torch.zeros(
-            q.shape[0], device=q.device, dtype=torch.int32
+        if precision == "mxfp8":
+            raise ValueError("MXFP8 indexer requires at least one K row")
+        empty = (
+            torch.full((q.shape[0], topk), -1, device=q.device, dtype=torch.int32),
+            torch.zeros(q.shape[0], device=q.device, dtype=torch.int32),
         )
-    # Score the CP-local query shard in one call, matching the CSA dense backend.
-    # DSA's _indexer_topk_from_score_chunks / _indexer_top_k_wrapper_chunked
-    # in dsa_cudnn_kernels.py (#5099) are references if profiling identifies this
-    # workspace as an end-to-end peak and motivates ratio-aware query chunking.
-    scores = _DSA.indexer_forward_wrapper(
+        return (*empty, None) if return_softmax else empty
+    return sbhd.indexer_topk(
         q,
-        k.unsqueeze(1),
-        w,
-        ratio=ratio,
+        k,
+        weights,
+        topk,
+        ratio,
+        indexer_softmax_scale,
         cu_seqlens_q=cu_seqlens_q,
-        cu_seqlens_k=cu_seqlens_kv,
+        cu_seqlens_kv=cu_seqlens_kv,
         max_seqlen_q=max_seqlen_q,
-        max_seqlen_k=max_seqlen_kv,
+        max_seqlen_kv=max_seqlen_kv,
         q_causal_offsets=q_causal_offsets,
-    )["scores"].contiguous()
-    lengths = packed_layout.build_seq_lens(
-        cu_seqlens_q, cu_seqlens_kv, q.shape[0], ratio, q_causal_offsets
+        compact_workspace=compact_workspace,
+        precision=precision,
+        deterministic=deterministic,
+        return_softmax=return_softmax,
     )
-    candidates = _DSA.indexer_top_k_wrapper(
-        scores, lengths, top_k=min(topk, max_seqlen_kv), next_n=1, return_val=False
-    )["indices"]
-    return packed_layout.sanitize_topk(candidates, scores, lengths, output_width=topk)

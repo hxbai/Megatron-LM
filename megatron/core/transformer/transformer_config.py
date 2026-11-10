@@ -1,5 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+import inspect
 import logging
 import math
 import os
@@ -394,6 +395,9 @@ class TransformerConfig(ModelParallelConfig):
     Set to 0 to disable indexer loss; in that mode the non-differentiable indexer projections are
     frozen and excluded from gradient/optimizer bookkeeping.
     """
+
+    dsa_indexer_precision: Literal["bf16", "mxfp8"] = "bf16"
+    """Precision of the DSv4 compact indexer scoring and Top-K kernels."""
 
     dsa_indexer_use_sparse_loss: bool = False
     """Whether to use sparse DSA indexer loss. If True, the indexer loss will be computed using the
@@ -2143,6 +2147,15 @@ class TransformerConfig(ModelParallelConfig):
                     "dsa_indexer_loss_coeff=0 or dsa_indexer_kpool=1."
                 )
         elif self.experimental_attention_variant == "dsv4_hybrid":
+            if self.dsa_indexer_precision not in ("bf16", "mxfp8"):
+                raise ValueError("dsa_indexer_precision must be 'bf16' or 'mxfp8'")
+            uses_mxfp8_indexer = (
+                self.dsa_indexer_precision == "mxfp8"
+                and not self.csa_dense_mode
+                and 4 in (self.csa_compress_ratios or [])
+            )
+            if uses_mxfp8_indexer and self.dsa_kernel_backend != "cudnn":
+                raise ValueError("MXFP8 DSA indexer requires dsa_kernel_backend='cudnn'")
             assert self.multi_latent_attention, "DSv4 Hybrid requires multi_latent_attention."
             assert self.csa_compress_ratios is not None, "csa_compress_ratios must be set"
             mtp_layers = self.mtp_num_layers or 0
@@ -2179,6 +2192,34 @@ class TransformerConfig(ModelParallelConfig):
                 )
                 uses_ratio4_indexer = 4 in self.csa_compress_ratios and not self.csa_dense_mode
                 indexer_loss_enabled = (self.dsa_indexer_loss_coeff or 0.0) > 0
+                if uses_mxfp8_indexer and uses_ratio4_indexer:
+                    if sm[0] < 10:
+                        raise ValueError("MXFP8 compact DSA indexer requires SM100 or later")
+                    if self.dsa_indexer_n_heads != 64 or self.dsa_indexer_head_dim != 128:
+                        raise ValueError(
+                            "MXFP8 compact DSA indexer requires 64 heads of dimension 128"
+                        )
+                    if indexer_loss_enabled and not self.dsa_indexer_use_sparse_loss:
+                        raise ValueError("MXFP8 DSA indexer requires sparse indexer loss")
+                    from cudnn import DSA
+
+                    wrapper = getattr(DSA, "indexer_forward_top_k_wrapper", None)
+                    required = {
+                        "precision",
+                        "q_scale",
+                        "k_scale",
+                        "deterministic",
+                        "cu_seqlens_q_scale_padded",
+                        "cu_seqlens_k_scale_padded",
+                        "sf_vec_size",
+                    }
+                    available = (
+                        set(inspect.signature(wrapper).parameters) if callable(wrapper) else set()
+                    )
+                    if required - available:
+                        raise ValueError(
+                            "MXFP8 indexer requires a compatible cuDNN Frontend compact wrapper"
+                        )
                 if (
                     sm[0] == 9
                     and uses_ratio4_indexer

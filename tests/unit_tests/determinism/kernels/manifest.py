@@ -1011,6 +1011,18 @@ KERNELS: Tuple[KernelEntry, ...] = (
         notes="Fixed-order window/sink and compressed-key LSE reductions; teacher-only forward kernels.",
     ),
     KernelEntry(
+        name="csa_compact_indexer",
+        sources=(
+            "megatron/core/quantization/indexer_quantization.py",
+            "megatron/core/transformer/experimental_attention_variant/csa_utils/fused_sparse_attention.py",
+        ),
+        tests=(K + "test_csa_compact_indexer.py",),
+        kind="dispatch",
+        notes="Compact BF16 Top-K, TE MXFP8 conversion and Triton scale packing, plus "
+        "compiled packed metadata. SM100 dispatch tests skip on older devices. "
+        "Sparse attention backward remains unqualified for bit-exact replay.",
+    ),
+    KernelEntry(
         name="csa_packed_layout_and_loss",
         sources=(
             "megatron/core/transformer/experimental_attention_variant/csa_utils/cp_utils.py",
