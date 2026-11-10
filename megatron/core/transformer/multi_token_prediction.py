@@ -14,7 +14,11 @@ from torch import Tensor
 
 from megatron.core import InferenceParams, parallel_state, tensor_parallel
 from megatron.core.context_parallel import ContextParallelBatch, convert_cp_layout
-from megatron.core.context_parallel.sequence_roll import roll_contiguous, roll_contiguous_fields
+from megatron.core.context_parallel.sequence_roll import (
+    prepare_contiguous_sequence_roll,
+    roll_contiguous,
+    roll_contiguous_fields,
+)
 from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
@@ -560,10 +564,57 @@ class MTPLossLoggingHelper:
     tracker = {}
 
     @staticmethod
-    def save_metrics_to_tracker(
-        loss: torch.Tensor,
+    def configure_acceptance_collection(enabled: bool):
+        """Configure whether every microbatch collects acceptance statistics.
+
+        Training enables collection only when TensorBoard or W&B consumes the
+        metric. Standalone callers that do not configure a policy retain the
+        legacy collect-every-call behavior.
+        """
+        tracker = MTPLossLoggingHelper.tracker
+        tracker["acceptance_collection_enabled"] = enabled
+        if not enabled and "acceptance_counts" in tracker:
+            tracker["acceptance_counts"].zero_()
+
+    @staticmethod
+    def should_collect_acceptance() -> bool:
+        """Return whether this microbatch should collect acceptance statistics."""
+        return MTPLossLoggingHelper.tracker.get("acceptance_collection_enabled", True)
+
+    @staticmethod
+    def _save_acceptance_counts(
         correct: torch.Tensor,
         total: torch.Tensor,
+        layer_number: int,
+        num_layers: int,
+        reduce_group: Optional[torch.distributed.ProcessGroup],
+        avg_group: Optional[torch.distributed.ProcessGroup],
+    ):
+        """Accumulate packed correct/total counters for one later collective."""
+        tracker = MTPLossLoggingHelper.tracker
+        expected_shape = (2, num_layers)
+        if (
+            "acceptance_counts" not in tracker
+            or tracker["acceptance_counts"].shape != expected_shape
+        ):
+            tracker["acceptance_counts"] = torch.zeros(
+                expected_shape, device=torch.cuda.current_device()
+            )
+            # Keep the historical tracker names as views for compatibility; both
+            # counters are nevertheless reduced together as one packed tensor.
+            tracker["correct_values"] = tracker["acceptance_counts"][0]
+            tracker["total_values"] = tracker["acceptance_counts"][1]
+
+        tracker["acceptance_counts"][0, layer_number] += correct.detach()
+        tracker["acceptance_counts"][1, layer_number] += total.detach()
+        tracker["acceptance_reduce_group"] = reduce_group
+        tracker["acceptance_avg_group"] = avg_group
+
+    @staticmethod
+    def save_metrics_to_tracker(
+        loss: torch.Tensor,
+        correct: Optional[torch.Tensor],
+        total: Optional[torch.Tensor],
         layer_number: int,
         num_layers: int,
         reduce_group: torch.distributed.ProcessGroup = None,
@@ -611,10 +662,6 @@ class MTPLossLoggingHelper:
         tracker["per_token"] = per_token
         if "loss_values" not in tracker:
             tracker["loss_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-        if "correct_values" not in tracker:
-            tracker["correct_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
-        if "total_values" not in tracker:
-            tracker["total_values"] = torch.zeros(num_layers, device=torch.cuda.current_device())
 
         if per_token:
             assert num_tokens is not None
@@ -626,8 +673,14 @@ class MTPLossLoggingHelper:
             # Keep local normalized diagnostics available until the global reduction.
             loss = loss / num_tokens.clamp(min=1)
         tracker["loss_values"][layer_number] += loss.detach()
-        tracker["correct_values"][layer_number] += correct.detach()
-        tracker["total_values"][layer_number] += total.detach()
+        if (
+            MTPLossLoggingHelper.should_collect_acceptance()
+            and correct is not None
+            and total is not None
+        ):
+            MTPLossLoggingHelper._save_acceptance_counts(
+                correct, total, layer_number, num_layers, reduce_group, avg_group
+            )
         tracker["reduce_group"] = reduce_group
         tracker["avg_group"] = avg_group
 
@@ -645,10 +698,8 @@ class MTPLossLoggingHelper:
         tracker = MTPLossLoggingHelper.tracker
         if "loss_values" in tracker:
             tracker["loss_values"].zero_()
-        if "correct_values" in tracker:
-            tracker["correct_values"].zero_()
-        if "total_values" in tracker:
-            tracker["total_values"].zero_()
+        if "acceptance_counts" in tracker:
+            tracker["acceptance_counts"].zero_()
         for key in ("loss_sums", "loss_token_counts"):
             if key in tracker:
                 tracker[key].zero_()
@@ -682,16 +733,16 @@ class MTPLossLoggingHelper:
                     loss_values, group=tracker['avg_group'], op=torch.distributed.ReduceOp.AVG
                 )
 
-        for key in ["correct_values", "total_values"]:
-            if key not in tracker:
-                continue
-            values = tracker[key]
-            if tracker.get('reduce_group') is not None:
-                torch.distributed.all_reduce(values, group=tracker.get('reduce_group'))
-            if tracker.get('avg_group') is not None:
-                torch.distributed.all_reduce(
-                    values, group=tracker['avg_group'], op=torch.distributed.ReduceOp.SUM
-                )
+        if MTPLossLoggingHelper.should_collect_acceptance() and "acceptance_counts" in tracker:
+            # Correct/total remain views of one allocation, so each group reduces
+            # both counters in one collective. Keep group metadata for graph replay.
+            counts = tracker["acceptance_counts"]
+            for key in ("acceptance_reduce_group", "acceptance_avg_group"):
+                group = tracker.get(key)
+                if group is not None:
+                    torch.distributed.all_reduce(
+                        counts, group=group, op=torch.distributed.ReduceOp.SUM
+                    )
 
     @staticmethod
     def track_mtp_metrics(loss_scale, iteration, writer, wandb_writer=None, total_loss_dict=None):
@@ -745,12 +796,14 @@ class MTPLossLoggingHelper:
 
             if writer is not None:
                 writer.add_scalar(loss_name, loss, iteration)
-                writer.add_scalar(step_acc_name, step_rate, iteration)
-                writer.add_scalar(cum_acc_name, cum_rate, iteration)
+                if MTPLossLoggingHelper.should_collect_acceptance():
+                    writer.add_scalar(step_acc_name, step_rate, iteration)
+                    writer.add_scalar(cum_acc_name, cum_rate, iteration)
             if wandb_writer is not None:
                 wandb_writer.log({f"{loss_name}": loss}, iteration)
-                wandb_writer.log({f"{step_acc_name}": step_rate}, iteration)
-                wandb_writer.log({f"{cum_acc_name}": cum_rate}, iteration)
+                if MTPLossLoggingHelper.should_collect_acceptance():
+                    wandb_writer.log({f"{step_acc_name}": step_rate}, iteration)
+                    wandb_writer.log({f"{cum_acc_name}": cum_rate}, iteration)
 
         MTPLossLoggingHelper.clean_metrics_in_tracker()
 
@@ -1204,7 +1257,8 @@ def process_mtp_loss(
     rolled_num_tokens = original_num_tokens
     # LanguageModule's loss can return the argmax of the logits from its cross entropy, which
     # spares the acceptance metric a pass over them.
-    loss_returns_argmax = is_training and _accepts_return_argmax(compute_language_model_loss)
+    collect_acceptance = is_training and MTPLossLoggingHelper.should_collect_acceptance()
+    loss_returns_argmax = collect_acceptance and _accepts_return_argmax(compute_language_model_loss)
     if mtp_input_mask is not None:
         assert mtp_input_mask.shape == loss_mask.shape, (
             f"mtp_input_mask shape {mtp_input_mask.shape} must match "
@@ -1242,7 +1296,7 @@ def process_mtp_loss(
         else:
             head_loss = compute_language_model_loss(head_labels, mtp_logits)
         correct = total = None
-        if is_training:
+        if collect_acceptance:
             correct, total = _compute_mtp_acceptance_counts(
                 mtp_logits, head_labels, layer_loss_mask, tp_group=tp_group, preds=mtp_preds
             )
@@ -1257,10 +1311,22 @@ def process_mtp_loss(
 
         early_backward = not (is_graph_capturing() or is_graph_warmup())
 
+    loss_roll_context = None
+    if config.attention_cp_layout == "contiguous":
+        loss_roll_context = prepare_contiguous_sequence_roll(
+            (mtp_labels, loss_mask, mtp_input_mask),
+            cp_group,
+            packed_seq_params,
+            config.mtp_num_layers,
+            (0, 0, False),
+        )
     for mtp_layer_number in range(config.mtp_num_layers):
         if config.attention_cp_layout == "contiguous":
-            mtp_labels, loss_mask, mtp_input_mask = roll_contiguous_fields(
-                (mtp_labels, loss_mask, mtp_input_mask), cp_group, packed_seq_params
+            fields = (mtp_labels, loss_mask, mtp_input_mask)
+            mtp_labels, loss_mask, mtp_input_mask = (
+                loss_roll_context.roll(fields, mtp_layer_number)
+                if loss_roll_context is not None
+                else roll_contiguous_fields(fields, cp_group, packed_seq_params)
             )
             layer_loss_mask = loss_mask
             if mtp_input_mask is not None:
@@ -1694,6 +1760,8 @@ class MultiTokenPredictionLayer(MegatronModule):
         packed_seq_params: Optional[PackedSeqParams] = None,
         padding_mask: Optional[torch.Tensor] = None,
         mtp_input_mask: Optional[torch.Tensor] = None,
+        sequence_roll_context=None,
+        sequence_roll_depth=0,
     ):
         """
         Preprocesses input data for the Multi-Token Prediction (MTP) layers.
@@ -1730,11 +1798,13 @@ class MultiTokenPredictionLayer(MegatronModule):
                 group=self.tp_group,
             ).transpose(0, 1)
         if self.config.attention_cp_layout == "contiguous":
-            input_ids, position_ids, padding_mask, mtp_input_mask = roll_contiguous_fields(
-                (input_ids, position_ids, padding_mask, mtp_input_mask),
-                cp_group,
-                packed_seq_params,
-                fill_values=(0, 0, True, False),
+            fields = (input_ids, position_ids, padding_mask, mtp_input_mask)
+            input_ids, position_ids, padding_mask, mtp_input_mask = (
+                sequence_roll_context.roll(fields, sequence_roll_depth)
+                if sequence_roll_context is not None
+                else roll_contiguous_fields(
+                    fields, cp_group, packed_seq_params, fill_values=(0, 0, True, False)
+                )
             )
             if mtp_input_mask is not None:
                 mtp_input_mask = mtp_input_mask.to(dtype=torch.bool)
@@ -2221,6 +2291,8 @@ class MultiTokenPredictionLayer(MegatronModule):
         mtp_input_mask: Optional[Tensor] = None,
         packed_seq_params_by_layout: Optional[dict[CPLayout, PackedSeqParams | None]] = None,
         cp_layout_plan: Optional[THDCPLayoutPlan] = None,
+        sequence_roll_context=None,
+        sequence_roll_depth=0,
     ):
         """
         Execute the forward pass through the Multi-Token Prediction (MTP) layer.
@@ -2263,6 +2335,8 @@ class MultiTokenPredictionLayer(MegatronModule):
                 hidden_states=hidden_states,
                 packed_seq_params=packed_seq_params,
                 mtp_input_mask=mtp_input_mask,
+                sequence_roll_context=sequence_roll_context,
+                sequence_roll_depth=sequence_roll_depth,
             )
         else:
             decoder_input, hidden_states = self._get_precomputed_embeddings(
@@ -2799,6 +2873,20 @@ class MultiTokenPredictionBlock(MegatronModule):
         if hidden_state_mixing_enabled:
             hidden_state_history = [hidden_states]
 
+        sequence_roll_context = None
+        if (
+            self.config.attention_cp_layout == "contiguous"
+            and decoder_input is None
+            and not (padding_mask is not None and self.sequence_parallel)
+        ):
+            sequence_roll_context = prepare_contiguous_sequence_roll(
+                (input_ids, position_ids, padding_mask, mtp_input_mask),
+                cp_group,
+                packed_seq_params,
+                self.config.mtp_num_layers,
+                (0, 0, True, False),
+            )
+
         for iteration in range(self.config.mtp_num_layers):
             layer_idx = 0 if self.mtp_use_repeated_layer else iteration
 
@@ -2896,6 +2984,8 @@ class MultiTokenPredictionBlock(MegatronModule):
             hidden_states, input_ids, position_ids, padding_mask, mtp_input_mask = self.layers[
                 layer_idx
             ](
+                sequence_roll_context=sequence_roll_context,
+                sequence_roll_depth=iteration,
                 input_ids=input_ids,
                 position_ids=position_ids,
                 hidden_states=hidden_states_input,

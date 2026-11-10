@@ -1,6 +1,8 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 """Contiguous packed sequence rolls with explicit groups and differentiable boundary exchange."""
 
+from dataclasses import dataclass
+
 import torch
 import torch.distributed as dist
 
@@ -141,3 +143,87 @@ def roll_contiguous_fields(tensors, cp_group, packed_seq_params=None, fill_value
         if result is not None:
             result.masked_fill_(~valid, fill)
     return tuple(outputs)
+
+
+@dataclass(frozen=True)
+class ContiguousSequenceRollContext:
+    """Per-forward compact halos and boundary metadata for repeated token-field rolls.
+
+    The payload retains each field's dtype and only stores ``width`` successor rows.
+    Activations keep using the differentiable roll; no state survives a microbatch.
+    """
+
+    valid: torch.Tensor
+    halos: tuple
+    fill_values: tuple
+
+    def roll(self, tensors, depth):
+        """Apply one left roll to the previous depth without further CP communication."""
+        if depth < 0 or depth >= next(h for h in self.halos if h is not None).shape[-1]:
+            raise ValueError("Roll depth exceeds the prefetched halo width.")
+        outputs = []
+        for tensor, halo, fill in zip(tensors, self.halos, self.fill_values):
+            if tensor is None:
+                outputs.append(None)
+                continue
+            if halo is None:
+                raise ValueError("Each rolled token field requires a prefetched halo.")
+            result = torch.roll(tensor, -1, -1)
+            result[..., -1].copy_(halo[..., depth])
+            result.masked_fill_(~self.valid, fill)
+            outputs.append(result)
+        return tuple(outputs)
+
+
+def prepare_contiguous_sequence_roll(tensors, cp_group, packed_seq_params, width, fill_values):
+    """Fetch all prediction depths' compact successor rows in one grouped P2P.
+
+    Small local shards fall back to the one-depth protocol, which can propagate
+    values across more than one CP rank. Empty ranks and dense/CP1 inputs also
+    retain their established path.
+    """
+    present = [tensor for tensor in tensors if tensor is not None]
+    if not present or packed_seq_params is None or cp_group is None or cp_group.size() == 1:
+        return None
+    reference = present[0]
+    length = reference.shape[-1]
+    if width <= 0 or width > length:
+        return None
+    if len(tensors) != len(fill_values) or any(
+        t.requires_grad or t.shape[-1] != length or t.device != reference.device for t in present
+    ):
+        raise ValueError("Token fields require matching sequence lengths/devices and no gradients.")
+    valid = _continuation_mask(reference, packed_seq_params, cp_group, -1)
+    rank, size = cp_group.rank(), cp_group.size()
+    last = torch.tensor((rank + 1) * length - 1, device=reference.device)
+    real = packed_seq_params.cu_seqlens_q
+    physical = packed_seq_params.cu_seqlens_q_padded
+    physical = real if physical is None else physical
+    seq = torch.bucketize(last, physical[1:], right=True)
+    in_pack = seq < physical.numel() - 1
+    seq = seq.clamp_max(physical.numel() - 2)
+    end = physical[seq] + (real[1:] - real[:-1])[seq]
+    halo_valid = in_pack & (last + torch.arange(1, width + 1, device=reference.device) < end)
+    halos, sends, ops = [], [], []
+    for tensor, fill in zip(tensors, fill_values):
+        if tensor is None:
+            halos.append(None)
+            continue
+        halo = torch.full_like(tensor[..., :width], fill)
+        halos.append(halo)
+        if rank > 0:
+            send = tensor[..., :width].contiguous()
+            sends.append(send)
+            ops.append(
+                dist.P2POp(dist.isend, send, dist.get_global_rank(cp_group, rank - 1), cp_group)
+            )
+        if rank + 1 < size:
+            ops.append(
+                dist.P2POp(dist.irecv, halo, dist.get_global_rank(cp_group, rank + 1), cp_group)
+            )
+    for work in dist.batch_isend_irecv(ops) if ops else []:
+        work.wait()
+    for halo, fill in zip(halos, fill_values):
+        if halo is not None:
+            halo.masked_fill_(~halo_valid, fill)
+    return ContiguousSequenceRollContext(valid, tuple(halos), fill_values)

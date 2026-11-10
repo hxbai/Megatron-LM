@@ -3401,8 +3401,10 @@ class TestMultiTokenPrediction:
         for sharded, gathered in zip(results[False], results[True]):
             torch.testing.assert_close(gathered, sharded)
 
-    def test_process_mtp_loss_counts_with_argmax_from_loss(self, monkeypatch):
-        """When the loss returns the argmax of the logits, the acceptance counts use it."""
+    @pytest.mark.parametrize("collect_acceptance", [False, True])
+    def test_process_mtp_loss_counts_with_argmax_from_loss(self, monkeypatch, collect_acceptance):
+        """Request/reuse the loss argmax only when an acceptance consumer is configured."""
+        MTPLossLoggingHelper.configure_acceptance_collection(collect_acceptance)
         captured = {}
         calls = []
 
@@ -3444,9 +3446,13 @@ class TestMultiTokenPrediction:
                 metric_avg_group=object(),
             )
 
-        assert calls == [True, False]
-        assert captured["correct"].item() == 3
-        assert captured["total"].item() == 3
+        assert calls == [collect_acceptance, False]
+        if collect_acceptance:
+            assert captured["correct"].item() == 3
+            assert captured["total"].item() == 3
+        else:
+            assert captured["correct"] is None
+            assert captured["total"] is None
 
     @pytest.mark.skipif(not HAVE_TE, reason="needs Transformer Engine")
     @pytest.mark.parametrize("tp", [1, 2])
@@ -3909,6 +3915,71 @@ class TestMTPLossLoggingHelper:
         assert tracker["total_values"][layer_number] == total
         assert tracker["reduce_group"] is None
         assert tracker["avg_group"] is None
+
+    def test_acceptance_counters_reduce_together(self, monkeypatch):
+        group = object()
+        MTPLossLoggingHelper.save_metrics_to_tracker(
+            torch.tensor(2.0), torch.tensor(3.0), torch.tensor(5.0), 0, 2, avg_group=group
+        )
+        reduced = []
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_reduce",
+            lambda tensor, **kwargs: reduced.append((tensor, kwargs)),
+        )
+        MTPLossLoggingHelper.reduce_metrics_in_tracker()
+        tracker = MTPLossLoggingHelper.tracker
+        # One average for loss, one SUM for both acceptance counters.
+        assert len(reduced) == 2
+        assert reduced[1][0] is tracker["acceptance_counts"]
+        assert reduced[1][1]["op"] == torch.distributed.ReduceOp.SUM
+        torch.testing.assert_close(
+            tracker["acceptance_counts"][:, 0], torch.tensor([3.0, 5.0], device="cuda")
+        )
+        MTPLossLoggingHelper.clean_metrics_in_tracker()
+        assert tracker["acceptance_avg_group"] is group
+        assert torch.count_nonzero(tracker["acceptance_counts"]) == 0
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    @pytest.mark.parametrize("per_token", [False, True])
+    def test_acceptance_policy_survives_cuda_graph_replay(self, enabled, per_token):
+        MTPLossLoggingHelper.configure_acceptance_collection(enabled)
+        loss = torch.tensor(2.0, device="cuda")
+        correct = torch.tensor(3.0, device="cuda")
+        total = torch.tensor(5.0, device="cuda")
+
+        def save():
+            MTPLossLoggingHelper.save_metrics_to_tracker(
+                loss, correct, total, 0, 1, num_tokens=total if per_token else None
+            )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            save()
+        torch.cuda.current_stream().wait_stream(stream)
+        MTPLossLoggingHelper.clean_metrics_in_tracker()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            save()
+        MTPLossLoggingHelper.clean_metrics_in_tracker()
+        graph.replay()
+        graph.replay()
+        torch.cuda.synchronize()
+        tracker = MTPLossLoggingHelper.tracker
+        torch.testing.assert_close(
+            tracker["loss_values"], loss.view(1) * 2 / (total if per_token else 1)
+        )
+        if per_token:
+            torch.testing.assert_close(tracker["loss_sums"], loss.view(1) * 2)
+            torch.testing.assert_close(tracker["loss_token_counts"], total.view(1) * 2)
+        assert MTPLossLoggingHelper.should_collect_acceptance() is enabled
+        if enabled:
+            torch.testing.assert_close(
+                tracker["acceptance_counts"][:, 0], torch.stack((correct, total)) * 2
+            )
+        else:
+            assert "acceptance_counts" not in tracker
 
     def test_track_mtp_metrics(self):
         """Test tracking MTP metrics including acceptance rate."""

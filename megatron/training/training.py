@@ -3590,6 +3590,12 @@ def train_step(
                 iteration=iteration,
                 pg_collection=metric_pg_collection,
             )
+        if getattr(config, "mtp_num_layers", None):
+            # Writer objects exist only on the last rank. Global configuration
+            # flags keep acceptance/TP collective branches aligned on every rank.
+            MTPLossLoggingHelper.configure_acceptance_collection(
+                enabled=bool(cfg.logger.tensorboard_dir or cfg.logger.wandb_project)
+            )
         with grad_context, tensor_metric_context, _fb_cm:
             losses_reduced = forward_backward_func(
                 forward_step_func=forward_step_func,
