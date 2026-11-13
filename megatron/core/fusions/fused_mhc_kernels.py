@@ -410,18 +410,20 @@ if _TRITON_AVAILABLE:
             mask=mask_2d,
         )
 
-    def _triton_h_aggregate_fwd(x: Tensor, h_pre: Tensor) -> Tensor:
+    def _triton_h_aggregate_fwd(x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
         s, b, n, C = x.shape
         sb = s * b
-        out = torch.empty(sb, C, dtype=x.dtype, device=x.device)
+        if out is None:
+            out = torch.empty(s, b, C, dtype=x.dtype, device=x.device)
+        out_flat = out.view(sb, C)
         x_flat = x.contiguous().view(sb, n, C)
         h_flat = h_pre.contiguous().view(sb, n)
 
         grid = lambda META: (triton.cdiv(sb, META["BLOCK_S"]), triton.cdiv(C, META["BLOCK_C"]))
         _triton_h_agg_fwd_kernel[grid](
-            x_flat, h_flat, out, sb, C, n, x_flat.stride(0), x_flat.stride(1), x_flat.stride(2)
+            x_flat, h_flat, out_flat, sb, C, n, x_flat.stride(0), x_flat.stride(1), x_flat.stride(2)
         )
-        return out.view(s, b, C)
+        return out
 
     # ============================================================================
     # H_post BDA
@@ -1046,21 +1048,26 @@ if _CUTILE_AVAILABLE:
             gh_acc += ct.sum(go_expanded.astype(ct.float32) * x_tile.astype(ct.float32), axis=2)
         ct.store(gh, index=(pid, 0), tile=gh_acc.astype(gh.dtype))
 
-    def _cutile_h_aggregate_fwd(x: Tensor, h_pre: Tensor) -> Tensor:
+    def _cutile_h_aggregate_fwd(x: Tensor, h_pre: Tensor, out: Optional[Tensor] = None) -> Tensor:
         s, b, n, C = x.shape
         sb = s * b
         stream = torch.cuda.current_stream()
-        out = torch.empty(sb, C, dtype=x.dtype, device=x.device)
+        if out is None:
+            out = torch.empty(s, b, C, dtype=x.dtype, device=x.device)
+        out_flat = out.view(sb, C)
         x_flat = x.view(sb, n, C)
         h_flat = h_pre.view(sb, n)
 
         # Autotune disabled — causes cudaErrorLaunchFailure during training.
         tm, tc = math.gcd(sb, 4), math.gcd(C, 1024)
         ct.launch(
-            stream, (math.ceil(sb / tm),), _ct_h_agg_fwd_kernel, (x_flat, h_flat, out, n, tm, tc)
+            stream,
+            (math.ceil(sb / tm),),
+            _ct_h_agg_fwd_kernel,
+            (x_flat, h_flat, out_flat, n, tm, tc),
         )
 
-        return out.view(s, b, C)
+        return out
 
     def _cutile_h_aggregate_bwd(
         grad_output: Tensor, x: Tensor, h_pre: Tensor
@@ -2586,6 +2593,7 @@ if _CUTILE_AVAILABLE:
 from megatron.core.transformer.hyper_connection import (
     native_fused_add_3,
     native_h_aggregate,
+    native_h_aggregate_into,
     native_h_post_bda,
     native_sinkhorn,
 )
@@ -2899,6 +2907,33 @@ class FusedHAggregate(torch.autograd.Function):
         return grad_x, grad_h_pre, None
 
 
+class FusedHAggregateInto(FusedHAggregate):
+    """Accelerated aggregation writing into a captured consumer's fixed address."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, h_pre: Tensor, out: Tensor, backend: MHCBackend):
+        """Launch the existing arithmetic with caller-owned output storage."""
+        if out.shape != x.shape[:2] + x.shape[3:] or out.dtype != x.dtype:
+            raise ValueError("H-aggregate output shape/dtype must match the aggregation")
+        if out.device != x.device or not out.is_contiguous() or out.requires_grad:
+            raise ValueError("H-aggregate output must be a detached contiguous tensor")
+        ctx.mark_dirty(out)
+        triton_fwd = _get_triton_h_aggregate_fwd(backend)
+        if triton_fwd is not None:
+            triton_fwd(x, h_pre, out=out)
+        else:
+            _cutile_h_aggregate_fwd(x, h_pre, out=out)
+        ctx.save_for_backward(x, h_pre)
+        ctx.backend = backend
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        """Preserve the ordinary fused aggregate's backward dispatch."""
+        grad_x, grad_h_pre, _ = FusedHAggregate.backward(ctx, grad_output)
+        return grad_x, grad_h_pre, None, None
+
+
 class FusedHPostBDA(torch.autograd.Function):
     """H_post_bda dispatched according to the configured backend policy."""
 
@@ -2967,6 +3002,18 @@ def fused_h_aggregate(x: Tensor, h_pre: Tensor, *, backend: MHCBackend = "auto")
     if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
         return FusedHAggregate.apply(x, h_pre, backend)
     return native_h_aggregate(x, h_pre)
+
+
+def fused_h_aggregate_into(
+    x: Tensor, h_pre: Tensor, out: Tensor, *, backend: MHCBackend = "auto"
+) -> Tensor:
+    """Aggregate into a fixed graph input without a separate accelerated output."""
+    _validate_mhc_backend(backend)
+    if _backend_uses_triton(backend) or _backend_uses_cutile(backend):
+        if out.requires_grad:
+            raise ValueError("H-aggregate output must be detached")
+        return FusedHAggregateInto.apply(x, h_pre, out.detach(), backend)
+    return native_h_aggregate_into(x, h_pre, out)
 
 
 def fused_h_post_bda(

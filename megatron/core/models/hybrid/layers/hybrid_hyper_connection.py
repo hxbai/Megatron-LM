@@ -9,6 +9,7 @@ from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.ssm.context_parallel.chunkwise import PackedSequenceCPMetadata
+from megatron.core.tensor_parallel.random import CheckpointOutputBuffer
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.enums import CudaGraphModule
 from megatron.core.transformer.hyper_connection import HyperConnectionModule
@@ -181,10 +182,14 @@ class HyperConnectionHybridLayer(GraphableMegatronModule):
         # The graph takes scheduler-packed metadata as fixed-capacity offsets.
         kwargs = self.inner_layer._decompose_packed_graph_inputs(kwargs)
         hidden_states = args[0] if args else kwargs.pop("hidden_states")
-        # TE copies the aggregate into the graph's static input and keeps that copy for the
-        # graph's backward, so the aggregate is not checkpointed.
+        # Recompute into the captured address: rebinding an eager output's storage
+        # cannot change the pointer read by the attention backward graph.
+        output_buffer = CheckpointOutputBuffer(self.get_te_cuda_graph_static_hidden_input())
         aggregated, h_res, h_post, residual = self.hyper_connection(
-            hidden_states, return_residual=True
+            hidden_states,
+            mhc_recompute_manager=mhc_recompute_manager,
+            return_residual=True,
+            output_buffer=output_buffer,
         )
         outputs = super()._te_cuda_graph_replay(aggregated, **kwargs)
         output_with_bias = (outputs[0], outputs[1] if len(outputs) > 1 else None)

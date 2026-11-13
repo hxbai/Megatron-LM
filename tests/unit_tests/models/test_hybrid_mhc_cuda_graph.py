@@ -194,6 +194,24 @@ def _attention_hyper_connection(layer):
     return layer.self_attention_hyper_connection
 
 
+def _record_aggregate_buffers(monkeypatch):
+    """Observe producer addresses and recompute passes without retaining tensors."""
+    received = {}
+    aggregate = HyperConnectionModule.aggregate
+
+    def recording(self, *args, **kwargs):
+        output = aggregate(self, *args, **kwargs)
+        buffer = kwargs.get("output_buffer")
+        if buffer is not None:
+            received.setdefault(id(self), []).append(
+                (output.data_ptr(), buffer.consumer.data_ptr(), torch.is_grad_enabled())
+            )
+        return output
+
+    monkeypatch.setattr(HyperConnectionModule, "aggregate", recording)
+    return received
+
+
 def _config(kind, scopes, fused=False, tp=1, cp=1, ep=1, **overrides):
     moe = "moe" in kind
     return TransformerConfig(
@@ -436,6 +454,7 @@ class TestMHCTEGraphs:
         backend_calls = _record_mhc_backend_calls(monkeypatch)
         rebuilds = _count_recompute_rebuilds(monkeypatch)
         bda_managers = _record_bda_managers(monkeypatch)
+        aggregate_buffers = _record_aggregate_buffers(monkeypatch)
         init_num_microbatches_calculator(
             rank=0,
             global_batch_size=2,
@@ -571,6 +590,7 @@ class TestMHCTEGraphs:
             backend_calls["eager"].clear()
             rebuilds.clear()
             bda_managers.clear()
+            aggregate_buffers.clear()
             actual_output, actual_input_grad, actual_grads = step(graphed, value)
             if attention_graph_split:
                 # mHC runs eagerly around the replayed graphs, and its recompute regions re-run.
@@ -579,6 +599,11 @@ class TestMHCTEGraphs:
                 # The eager attention-side bias-dropout-add stays a recompute checkpoint.
                 for layer in expected:
                     assert bda_managers[id(_attention_hyper_connection(layer))] == [True]
+                    pointer = layer.get_te_cuda_graph_static_hidden_input().data_ptr()
+                    assert aggregate_buffers[id(_attention_hyper_connection(layer))] == [
+                        (pointer, pointer, False),
+                        (pointer, pointer, True),
+                    ]
             torch.testing.assert_close(actual_output, expected_output, rtol=2e-2, atol=2e-3)
             torch.testing.assert_close(actual_input_grad, expected_input_grad, rtol=2e-2, atol=2e-3)
             assert actual_grads.keys() == expected_grads.keys()

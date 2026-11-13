@@ -286,7 +286,7 @@ KERNELS: Tuple[KernelEntry, ...] = (
             "tests/unit_tests/fusions/test_fused_mhc_kernels.py",
         ),
         kind="triton",
-        notes="Sinkhorn / h_aggregate / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends.",
+        notes="Sinkhorn / h_aggregate (including fixed-address outputs) / h_post_bda / proj_rms_compute_h on the triton, native (torch.compile) and cuTile backends.",
     ),
     KernelEntry(
         name="streamwise_residual_ops",

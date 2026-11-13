@@ -222,6 +222,40 @@ class TestFusedSinkhorn:
 # ============================================================================
 
 
+@pytest.mark.parametrize("backend", ["native", "triton", "cutile"])
+def test_h_aggregate_direct_write_preserves_output_and_gradients(backend):
+    """Fixed-address outputs retain the public backend's arithmetic and gradients."""
+    from megatron.core.fusions.fused_mhc_kernels import fused_h_aggregate, fused_h_aggregate_into
+    from megatron.core.tensor_parallel.random import CheckpointOutputBuffer
+
+    if backend == "triton" and not is_triton_available():
+        pytest.skip("Triton unavailable")
+    if backend == "cutile" and not is_cutile_available():
+        pytest.skip("cuTile unavailable")
+    torch.manual_seed(19)
+    x = _rand(8, 1, 4, 256).requires_grad_()
+    h = _rand(8, 1, 4).float().requires_grad_()
+    gradient = _rand(8, 1, 256)
+    reference = fused_h_aggregate(x, h, backend=backend)
+    reference.backward(gradient)
+
+    direct_x = x.detach().clone().requires_grad_()
+    direct_h = h.detach().clone().requires_grad_()
+    storage = torch.zeros(8 * 256 + 256, device=DEVICE, dtype=DTYPE)
+    consumer = storage[256:].view(8, 1, 256).requires_grad_()
+    version = consumer._version
+    result = fused_h_aggregate_into(
+        direct_x, direct_h, CheckpointOutputBuffer(consumer).writer, backend=backend
+    )
+    assert result.data_ptr() == consumer.data_ptr()
+    assert consumer._version == version
+    assert torch.count_nonzero(storage[:256]) == 0
+    result.backward(gradient)
+    torch.testing.assert_close(result, reference, atol=FWD_ATOL, rtol=FWD_RTOL)
+    torch.testing.assert_close(direct_x.grad, x.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
+    torch.testing.assert_close(direct_h.grad, h.grad, atol=BWD_ATOL, rtol=BWD_RTOL)
+
+
 class TestNativeHAggregate:
     """Tests for native_h_aggregate."""
 

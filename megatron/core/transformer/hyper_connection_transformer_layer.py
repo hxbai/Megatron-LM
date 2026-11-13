@@ -249,11 +249,16 @@ class HyperConnectionTransformerLayer(TransformerLayer):
         kwargs = self._decompose_packed_graph_inputs(kwargs)
 
         nvtx_range_push(suffix="self_attention_hyper_connection")
-        # TE copies the aggregate into the graph's static input and keeps that copy for the
-        # graph's backward, so the read is eager rather than checkpointed.
+        from megatron.core.tensor_parallel.random import CheckpointOutputBuffer
+
+        # The producer and its recompute share the attention graph's input address.
+        output_buffer = CheckpointOutputBuffer(self.get_te_cuda_graph_static_hidden_input())
         aggregated, attn_state = apply_module(self.residual_read_self_attn)(
             hidden_states,
-            execution_context=HyperConnectionExecutionContext(self.self_attention_hyper_connection),
+            execution_context=HyperConnectionExecutionContext(
+                self.self_attention_hyper_connection, output_buffer=output_buffer
+            ),
+            recompute_context=self._residual_recompute_context(),
         )
         nvtx_range_pop(suffix="self_attention_hyper_connection")
 

@@ -966,6 +966,58 @@ class _RegionFunction(torch.autograd.Function):
         return (None,) + region.backpropagate(grad_outputs)
 
 
+class CheckpointOutputBuffer:
+    """A fixed-address output shared with a captured consumer.
+
+    The producer must write directly into ``writer`` on both passes. The consumer's
+    allocation stays alive across discard/rebuild; only its contents are recomputed.
+    """
+
+    def __init__(self, consumer: torch.Tensor):
+        if not isinstance(consumer, torch.Tensor):
+            raise TypeError("A checkpoint output buffer must be a tensor")
+        if consumer.layout != torch.strided or not consumer.is_contiguous():
+            raise ValueError("A checkpoint output buffer must be contiguous")
+        self.consumer = consumer
+        self._data_ptr = consumer.data_ptr()
+        self._metadata = (consumer.shape, consumer.dtype, consumer.device, consumer.layout)
+
+    def validate_address(self) -> None:
+        """Reject rebinding before a captured kernel can read the wrong allocation."""
+        if self.consumer.data_ptr() != self._data_ptr:
+            raise RuntimeError("Checkpoint output buffer changed address")
+        if (
+            self.consumer.shape,
+            self.consumer.dtype,
+            self.consumer.device,
+            self.consumer.layout,
+        ) != self._metadata:
+            raise ValueError("Checkpoint output buffer changed metadata")
+
+    @property
+    def writer(self) -> torch.Tensor:
+        """Create a fresh TensorImpl and version counter over the captured bytes."""
+        self.validate_address()
+        # detach() shares the consumer's version counter. An independent counter also
+        # prevents an eager recompute write from invalidating captured autograd state.
+        writer = torch.empty(0, dtype=self.consumer.dtype, device=self.consumer.device)
+        writer.set_(
+            self.consumer.untyped_storage(), self.consumer.storage_offset(), self.consumer.shape
+        )
+        return writer
+
+    def validate_output(self, outputs: tuple) -> None:
+        """Require one producer output at the captured address, without an extra copy."""
+        self.validate_address()
+        if len(outputs) != 1 or not isinstance(outputs[0], torch.Tensor):
+            raise ValueError("A fixed checkpoint output buffer requires one tensor output")
+        output = outputs[0]
+        if output.data_ptr() != self._data_ptr:
+            raise RuntimeError("Checkpoint producer did not direct-write its output buffer")
+        if (output.shape, output.dtype, output.device, output.layout) != self._metadata:
+            raise ValueError("Checkpoint producer changed its output buffer metadata")
+
+
 class _RecomputeRegion:
     """One call of a checkpointed function, plus what is needed to re-run it in backward.
 
@@ -975,7 +1027,12 @@ class _RecomputeRegion:
     """
 
     def __init__(
-        self, function: Callable, args: tuple, use_te_context: bool, retain_input_tensors: bool
+        self,
+        function: Callable,
+        args: tuple,
+        use_te_context: bool,
+        retain_input_tensors: bool,
+        output_buffer: Optional[CheckpointOutputBuffer] = None,
     ):
         self.state: Optional[_RegionState] = None
         self._function = function
@@ -983,6 +1040,7 @@ class _RecomputeRegion:
         # Taken before the function draws any random number.
         self._rng_states, self._rng_contents = _get_recompute_rng_states()
         self._te_context = _TERecomputeContext(use_te_context)
+        self._output_buffer = output_buffer
         self._retained_storage_ptrs = (
             frozenset(t.untyped_storage().data_ptr() for t in self._layout.tensors_of(args))
             if retain_input_tensors
@@ -997,6 +1055,8 @@ class _RecomputeRegion:
         """Run the function under no_grad and stash its tensor inputs for the rebuild."""
         tensors = self._layout.tensors_of(args)
         result = _RegionFunction.apply(self, *tensors)
+        if self._output_buffer is not None:
+            self._output_buffer.validate_output(_as_tuple(result))
         self._stash = _InputStash.apply(*tensors)
         self.state = _RegionState.RECORDED
         return result
@@ -1013,6 +1073,10 @@ class _RecomputeRegion:
         self._output_aliases = tuple(
             output.detach() if isinstance(output, torch.Tensor) else None for output in outputs
         )
+        if self._output_buffer is not None:
+            self._output_buffer.validate_output(outputs)
+            self.state = _RegionState.RELEASED
+            return
         for alias in self._output_aliases:
             if alias is None:
                 continue
@@ -1036,6 +1100,8 @@ class _RecomputeRegion:
             )
 
         leaves = self._unstash_inputs()
+        if self._output_buffer is not None:
+            self._output_buffer.validate_address()
         with _replay_rng_states(self._rng_states, self._rng_contents):
             with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
@@ -1061,6 +1127,9 @@ class _RecomputeRegion:
 
     def _share_rebuilt_storages(self, outputs: tuple) -> None:
         """Point every released output storage at the rebuilt data."""
+        if self._output_buffer is not None:
+            self._output_buffer.validate_output(outputs)
+            return
         if not self._output_aliases:
             return
         if len(outputs) != len(self._output_aliases):
@@ -1174,7 +1243,9 @@ class CheckpointWithoutOutput:
     discarded output tensors are directly saved in the following modules for backward computation.
     """
 
-    def __init__(self, fp8=False, ckpt_manager=None, retain_input_tensors=False):
+    def __init__(
+        self, fp8=False, ckpt_manager=None, retain_input_tensors=False, output_buffer=None
+    ):
         """
         Initialize CheckpointWithoutOutput.
 
@@ -1194,10 +1265,15 @@ class CheckpointWithoutOutput:
                          output without registering individual hooks.
             retain_input_tensors: Whether outputs sharing storage with checkpoint inputs
                                   should be retained when discarding outputs.
+            output_buffer: Optional CheckpointOutputBuffer for a captured consumer. Its
+                           storage is preserved, and the producer must direct-write it.
         """
         self.fp8 = fp8 is not None
         self.ckpt_manager = ckpt_manager
         self.retain_input_tensors = retain_input_tensors
+        if output_buffer is not None and not isinstance(output_buffer, CheckpointOutputBuffer):
+            raise TypeError("output_buffer must be a CheckpointOutputBuffer")
+        self.output_buffer = output_buffer
         # Outputs of the latest checkpoint() call, as a tuple, until they are released.
         self.outputs = None
         self._region: Optional[_RecomputeRegion] = None
@@ -1227,9 +1303,14 @@ class CheckpointWithoutOutput:
         if is_graph_warmup() or not records_graph:
             self.outputs = None
             self._region = self._released_region = None
-            return run_function(*args)
+            result = run_function(*args)
+            if self.output_buffer is not None:
+                self.output_buffer.validate_output(_as_tuple(result))
+            return result
 
-        region = _RecomputeRegion(run_function, args, self.fp8, self.retain_input_tensors)
+        region = _RecomputeRegion(
+            run_function, args, self.fp8, self.retain_input_tensors, self.output_buffer
+        )
         result = region.record(args)
         self._region, self._released_region = region, None
         self.outputs = _as_tuple(result)

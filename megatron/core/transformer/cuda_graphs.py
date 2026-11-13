@@ -2589,6 +2589,8 @@ class TECudaGraphHelper:
         # Generate sample arguments and keyword arguments for capturing.
         sample_args = [None] * (len(self.flattened_callables) * self.num_microbatches)
         sample_kwargs = [None] * (len(self.flattened_callables) * self.num_microbatches)
+        track_mhc_intervals = self._uses_mhc_direct_write_inputs()
+        self._mhc_sample_order_intervals = {}
 
         rotary_pos_emb_cache = {}
 
@@ -2699,6 +2701,8 @@ class TECudaGraphHelper:
                     callables_curr_chunk = self.callables_per_chunk[model_chunk_idx]
                 for layer_idx, layer in enumerate(callables_curr_chunk):
                     per_callable_fwd_idx = sample_start_idx + layer_idx
+                    if track_mhc_intervals:
+                        self._mhc_sample_order_intervals[per_callable_fwd_idx] = [idx, None]
 
                     # Get sample_args and sample_kwargs for index per_callable_fwd_idx.
                     assert (
@@ -2773,6 +2777,8 @@ class TECudaGraphHelper:
                 for sample_keys, per_callable_fwd_idx in fwd_sample_queues[model_chunk_idx][
                     :num_consumed_samples
                 ]:
+                    if track_mhc_intervals:
+                        self._mhc_sample_order_intervals[per_callable_fwd_idx][1] = idx
                     if sample_keys not in consumed_sample_queue:
                         consumed_sample_queue[sample_keys] = []
                     consumed_sample_queue[sample_keys].append(per_callable_fwd_idx)
@@ -2784,6 +2790,35 @@ class TECudaGraphHelper:
                 continue
 
         return sample_args, sample_kwargs
+
+    def _uses_mhc_direct_write_inputs(self):
+        """Whether eager mHC producers write into captured attention inputs."""
+        return getattr(self.config, "mhc_recompute_attn_cuda_graph_split", False)
+
+    def _validate_mhc_static_hidden_inputs(self, sample_args):
+        """Reject aliased input addresses whose forward/backward lifetimes overlap."""
+        if not self._uses_mhc_direct_write_inputs():
+            return
+        indices_by_ptr = {}
+        for index, args in enumerate(sample_args):
+            indices_by_ptr.setdefault(args[0].data_ptr(), []).append(index)
+        for pointer, indices in indices_by_ptr.items():
+            if len(indices) == 1:
+                continue
+            intervals = []
+            for index in indices:
+                interval = self._mhc_sample_order_intervals.get(index)
+                if interval is None:
+                    raise RuntimeError("mHC static input has no capture-order liveness window")
+                start, end = interval
+                intervals.append((start, math.inf if end is None else end, index))
+            intervals.sort()
+            for (_, end, previous), (start, _, following) in zip(intervals, intervals[1:]):
+                if start < end:
+                    raise RuntimeError(
+                        f"mHC static inputs {previous} and {following} share address "
+                        f"{pointer:#x} but their forward/backward lifetimes overlap"
+                    )
 
     def _get_amax_reduction_group(self, with_context_parallel=False, tp_only_amax_red=False):
         """Get the FP8 amax reduction group the caller rank belongs to."""
@@ -3052,6 +3087,9 @@ class TECudaGraphHelper:
                 graphs = make_graphed_callables(
                     tuple(self.flattened_callables), sample_args, **kwargs
                 )
+            # TE can rebind sample tensors while optimizing buffer reuse. Validate
+            # and retain the final surfaces, rather than the pre-capture inputs.
+            self._validate_mhc_static_hidden_inputs(sample_args)
 
             # The returned callables can outlive this helper. Share the capture's
             # constants with those actual graph owners instead of retaining them here.
@@ -3061,9 +3099,11 @@ class TECudaGraphHelper:
 
             # Push the captured graphs to the corresponding TransformerBlock.
             num_layers_accumulated = 0
+            retain_mhc_inputs = self._uses_mhc_direct_write_inputs()
             for layers in self.callables_per_chunk:
                 for layer_number, layer in enumerate(layers):
                     layer.cuda_graphs = []
+                    static_hidden_inputs = []
                     for batch_number in range(self.num_microbatches):
                         if self.config.overlap_moe_expert_parallel_comm:
                             graph_idx = (
@@ -3076,6 +3116,10 @@ class TECudaGraphHelper:
                                 + layer_number
                             )
                         layer.cuda_graphs.append(graphs[graph_idx])
+                        if retain_mhc_inputs:
+                            static_hidden_inputs.append(sample_args[graph_idx][0])
+                    if retain_mhc_inputs:
+                        layer.set_te_cuda_graph_static_hidden_inputs(static_hidden_inputs)
                 num_layers_accumulated += len(layers)
 
             self._graphs_created = True
@@ -3113,6 +3157,7 @@ class TECudaGraphHelper:
                         graphs_not_reset += 1
                 layer.cuda_graphs = []
                 layer.cuda_graph_manual_hooks = []
+                layer.clear_te_cuda_graph_static_hidden_inputs()
 
         log_on_each_pipeline_stage(
             logger=logger,

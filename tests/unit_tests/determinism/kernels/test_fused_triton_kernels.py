@@ -527,17 +527,25 @@ def test_native_mhc_sinkhorn_checkpoint_replays_with_limited_compile_cache(compi
 
 
 @pytest.mark.parametrize("backend", _MHC_BACKENDS)
-def test_mhc_h_aggregate_replays_fwd_bwd(backend):
+@pytest.mark.parametrize("direct_write", [False, True])
+def test_mhc_h_aggregate_replays_fwd_bwd(backend, direct_write):
     if backend == "triton" and not fused_mhc_kernels.is_triton_available():
         pytest.skip("Triton mHC backend unavailable")
     seeded()
     x = _mhc_rand(S, B, N, C)
     h_pre = _mhc_rand(S, B, N)
+
+    def aggregate(x, h):
+        if direct_write:
+            destination = torch.empty(x.shape[:2] + x.shape[3:], dtype=x.dtype, device=x.device)
+            return fused_mhc_kernels.fused_h_aggregate_into(x, h, destination, backend=backend)
+        return fused_mhc_kernels.fused_h_aggregate(x, h, backend=backend)
+
     assert_replays_bit_exact(
-        lambda x, h: fused_mhc_kernels.fused_h_aggregate(x, h, backend=backend),
+        aggregate,
         (x, h_pre),
         replays=3,
-        what=f"mhc h_aggregate[{backend}]",
+        what=f"mhc h_aggregate[{backend}, direct_write={direct_write}]",
     )
 
 

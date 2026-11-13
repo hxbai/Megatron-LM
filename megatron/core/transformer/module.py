@@ -225,6 +225,8 @@ class GraphableMegatronModule(MegatronModule):
             # script with the graphs returned by make_graphed_callables API before the first
             # training step.
             self.cuda_graphs = []
+            self._te_cuda_graph_static_hidden_inputs = ()
+            self._te_cuda_graph_static_hidden_input_ptrs = ()
             # List to store forward pre-hooks. Forward pre-hooks are not captured into CUDA
             # graphs. Those hooks and args are collected in this list and should be manually
             # triggered before CUDA Graph running. This is required to ensure the correct param
@@ -235,6 +237,31 @@ class GraphableMegatronModule(MegatronModule):
             # calls wgrad computation in attention module (contains attn and shared expert)
             # according to CUDA graph scope.
             self.cuda_graph_backward_dw_wrapper = None
+
+    def set_te_cuda_graph_static_hidden_inputs(self, inputs):
+        """Attach the final TE input surfaces in the same order as ``cuda_graphs``."""
+        inputs = tuple(inputs)
+        if len(inputs) != len(self.cuda_graphs):
+            raise ValueError("TE static hidden-input count must match the graph count")
+        if not all(isinstance(tensor, torch.Tensor) and tensor.is_cuda for tensor in inputs):
+            raise TypeError("TE static hidden inputs must be CUDA tensors")
+        self._te_cuda_graph_static_hidden_inputs = inputs
+        self._te_cuda_graph_static_hidden_input_ptrs = tuple(t.data_ptr() for t in inputs)
+
+    def get_te_cuda_graph_static_hidden_input(self):
+        """Return the captured input for the exact slot selected by graph replay."""
+        if not self._te_cuda_graph_static_hidden_inputs:
+            raise RuntimeError("TE static hidden inputs have not been attached")
+        index = self._te_cuda_graph_index(getattr(self, "current_microbatch", 0))
+        tensor = self._te_cuda_graph_static_hidden_inputs[index]
+        if tensor.data_ptr() != self._te_cuda_graph_static_hidden_input_ptrs[index]:
+            raise RuntimeError("TE static hidden input changed address")
+        return tensor
+
+    def clear_te_cuda_graph_static_hidden_inputs(self):
+        """Release captured input handles when their graphs are deleted."""
+        self._te_cuda_graph_static_hidden_inputs = ()
+        self._te_cuda_graph_static_hidden_input_ptrs = ()
 
     def init_backward_dw_wrapper(self):
         """Initialize ``self.backward_dw_wrapper`` for delayed-wgrad scheduling.
