@@ -731,8 +731,13 @@ def update_seqlen_stats_from_cu_seqlens(cu_seqlens):
     ``_seqlen_stats_active`` flag is set so that ``consume_*`` knows to issue
     the all-reduce; BSHD callers that never invoke this function leave the
     flag at ``False`` and pay zero collective cost.
+
+    When the packing scheduler has already supplied global batch statistics,
+    ignore forward updates until consume resets the accumulator.
     """
     global _seqlen_stats_in_iteration, _seqlen_stats_active, _seqlen_stats_are_global
+    if _seqlen_stats_are_global:
+        return
     if cu_seqlens is None or cu_seqlens.numel() < 2:
         return
     # Pin the accumulator to the current CUDA device when available so the
@@ -786,8 +791,9 @@ def consume_seqlen_stats_in_iteration() -> Tuple[Optional[float], Optional[float
         fuse onto one device tensor and consume issues a single 2-element
         all-reduce.
 
-    Sync cost: exactly ONE all-reduce of a 2-element ``float64`` tensor and ONE
-    host sync (``tolist()``). Skipped entirely when the flag is ``False``.
+    Local statistics require ONE all-reduce of a 2-element ``float64`` tensor
+    and ONE host sync (``tolist()``). Scheduler-provided global statistics skip
+    the collective. Both are skipped when the active flag is ``False``.
 
     All ranks within one DP group accumulated identical values (``cu_seqlens`` is
     replicated across TP/CP/PP); the world all-reduce therefore overcounts by a

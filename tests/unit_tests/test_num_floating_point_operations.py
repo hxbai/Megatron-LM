@@ -27,6 +27,7 @@ from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.training import (
     consume_seqlen_stats_in_iteration,
     num_floating_point_operations,
+    set_seqlen_stats_in_iteration,
     update_seqlen_stats_from_cu_seqlens,
 )
 
@@ -35,6 +36,7 @@ def _reset_seqlen_accumulator():
     """Tear down the per-iteration accumulator between tests."""
     training_module._seqlen_stats_in_iteration = None
     training_module._seqlen_stats_active = False
+    training_module._seqlen_stats_are_global = False
 
 
 def _make_gpt_config(
@@ -460,6 +462,33 @@ class TestAccumulator:
         total_real_tokens, seqlen_squared_sum = consume_seqlen_stats_in_iteration()
         assert total_real_tokens == 200 + 250
         assert seqlen_squared_sum == 20000 + 42500
+
+    def test_scheduler_stats_ignore_virtual_pipeline_updates(self, monkeypatch):
+        # TP1/CP16/PP4/DP4: four DP batches each contain lengths [100, 200].
+        monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.distributed, "all_reduce", lambda tensor: tensor.mul_(256))
+        monkeypatch.setattr(training_module.mpu, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(training_module.mpu, "get_tensor_model_parallel_world_size", lambda: 1)
+        monkeypatch.setattr(training_module.mpu, "get_context_parallel_world_size", lambda: 16)
+        monkeypatch.setattr(
+            training_module.mpu, "get_pipeline_model_parallel_world_size", lambda: 4
+        )
+        set_seqlen_stats_in_iteration(1200, 200000)
+
+        cu = torch.tensor([0, 100, 300], dtype=torch.int32)
+        for _ in range(4):  # Each VPP stage sees the same microbatch metadata.
+            update_seqlen_stats_from_cu_seqlens(cu)
+
+        # The scheduler already counted the global batch, including all DP ranks.
+        assert consume_seqlen_stats_in_iteration() == (1200, 200000)
+
+    def test_local_accumulation_resumes_after_consuming_scheduler_stats(self):
+        set_seqlen_stats_in_iteration(1200, 200000)
+        assert consume_seqlen_stats_in_iteration() == (1200, 200000)
+
+        # The next iteration may not use the packing scheduler.
+        update_seqlen_stats_from_cu_seqlens(torch.tensor([0, 100, 300], dtype=torch.int32))
+        assert consume_seqlen_stats_in_iteration() == (300, 50000)
 
     def test_consume_resets_accumulator(self):
         cu = torch.tensor([0, 100, 200], dtype=torch.int32)
