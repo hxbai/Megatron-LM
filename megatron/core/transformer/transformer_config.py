@@ -3313,12 +3313,18 @@ class TransformerConfig(ModelParallelConfig):
                     "'mhc' is in recompute_modules."
                 )
             if self.fine_grained_activation_offloading:
-                raise NotImplementedError(
-                    "'mhc' in recompute_modules + fine_grained_activation_offloading is "
-                    "not yet supported. The mHC recompute hook currently fires before "
-                    "the offloading backward chunk is initialized, causing tensor_pop "
-                    "on a None chunk. Disable one of them."
-                )
+                # Only the norm offload contexts wrap mHC checkpoints. Their saved
+                # tensors would be unpacked by group recompute before the offload
+                # backward chunk is initialized. Attention and expert offload
+                # contexts live inside the uncheckpointed branch instead.
+                conflicting = {"attn_norm", "mlp_norm"} & set(self.offload_modules or [])
+                if conflicting:
+                    raise ValueError(
+                        "'mhc' recompute is incompatible with offload_modules "
+                        f"{sorted(conflicting)}: recompute runs before the offload "
+                        "backward chunk is initialized. Remove these norm offload "
+                        "modules or disable mHC recompute."
+                    )
 
         use_residual_stream_recompute = (
             self.recompute_granularity == "selective"
@@ -4271,14 +4277,29 @@ class TransformerConfig(ModelParallelConfig):
             "transformer_engine",
             "full_iteration",
         ):
-            if uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
+            if self.cuda_graph_impl == "full_iteration":
+                # The complete forward/backward graph records the eager recompute
+                # kernels and storage rebinding. Unlike a per-layer TE graph, it
+                # does not need an eager producer between captured consumers.
+                # Rewinding RNG contents during capture is unsupported, however.
+                if uses_mhc_recompute and (
+                    self.hidden_dropout != 0.0 or self.attention_dropout != 0.0
+                ):
+                    raise ValueError(
+                        "mHC recompute with full-iteration CUDA graphs requires hidden_dropout=0 "
+                        "and attention_dropout=0; captured recompute cannot rewind dropout RNG."
+                    )
+            elif uses_mhc_recompute and not self.mhc_recompute_attn_cuda_graph_split:
                 raise NotImplementedError(
                     "mHC CUDA graphs capture the mHC aggregate and bias-dropout-add, which "
                     "selective mHC recompute must run eagerly. For Transformer Engine graphs, "
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
-            if self.fine_grained_activation_offloading or self.cpu_offloading:
+            if self.cpu_offloading or (
+                self.fine_grained_activation_offloading
+                and self.cuda_graph_impl == "transformer_engine"
+            ):
                 raise NotImplementedError(
                     "mHC CUDA graphs do not yet support activation offloading."
                 )

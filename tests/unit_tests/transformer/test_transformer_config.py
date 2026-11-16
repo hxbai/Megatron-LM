@@ -10,6 +10,72 @@ from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_te_min_version
 
 
+@pytest.mark.parametrize("cuda_graph_impl", ["none", "full_iteration"])
+def test_mhc_recompute_accepts_core_attention_offload(cuda_graph_impl):
+    TransformerConfig(
+        num_layers=2,
+        hidden_size=128,
+        num_attention_heads=4,
+        enable_mhc_connections=True,
+        recompute_granularity="selective",
+        recompute_modules=["mhc"],
+        fine_grained_activation_offloading=True,
+        offload_modules=["core_attn"],
+        fine_grained_offloading_max_inflight_offloads=1,
+        cuda_graph_impl=cuda_graph_impl,
+        hidden_dropout=0.0,
+        attention_dropout=0.0,
+    )
+
+
+@pytest.mark.parametrize("offload_module", ["attn_norm", "mlp_norm"])
+def test_mhc_recompute_rejects_norm_offload(offload_module):
+    with pytest.raises(ValueError, match="incompatible with offload_modules"):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            enable_mhc_connections=True,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn", offload_module],
+        )
+
+
+@pytest.mark.parametrize("dropout_field", ["hidden_dropout", "attention_dropout"])
+def test_mhc_full_iteration_graph_rejects_dropout(dropout_field):
+    dropout = {"hidden_dropout": 0.0, "attention_dropout": 0.0, dropout_field: 0.1}
+    with pytest.raises(ValueError, match="requires hidden_dropout=0 and attention_dropout=0"):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            enable_mhc_connections=True,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            cuda_graph_impl="full_iteration",
+            **dropout,
+        )
+
+
+def test_mhc_te_attention_graph_still_rejects_offload():
+    with pytest.raises(NotImplementedError, match="mHC CUDA graphs do not yet support"):
+        TransformerConfig(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            enable_mhc_connections=True,
+            recompute_granularity="selective",
+            recompute_modules=["mhc"],
+            mhc_recompute_attn_cuda_graph_split=True,
+            cuda_graph_impl="transformer_engine",
+            cuda_graph_modules=["attn"],
+            fine_grained_activation_offloading=True,
+            offload_modules=["core_attn"],
+        )
+
+
 def _make_glu_interleave_config(**overrides):
     kwargs = dict(
         num_layers=1,
