@@ -2596,6 +2596,10 @@ class GTPShardedParam(torch.nn.Parameter):
         if async_op is None:
             async_op = GTP_CONFIG.async_reduction and self.prev_w is not None
         if async_op:
+            # A graph-boundary drain may have finalized the preceding RS and retired its
+            # handle. This new contribution must not inherit that completion marker, or
+            # the predecessor's cascade will skip its main_grad add and grad-ready hook.
+            self._already_finalized = False
             # Async RS (not last weight — deferred finish). Pre-RS work on caller; NCCL wrap
             # lives at the collective site inside _reduce_scatter (mirrors the AG prefetch sites).
             _, rs_handle, release_bufs = self._reduce_scatter(

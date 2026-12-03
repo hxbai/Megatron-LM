@@ -88,6 +88,7 @@ if HAVE_GTP:
         track_gtp_capture_comms,
         wait_async_comms,
     )
+    from megatron.core.tensor_parallel.gtp_te_cuda_graphs import make_graphed_callables_with_gtp
 else:
     # Placeholders so static analysis does not flag these GTP-only symbols as
     # possibly-used-before-assignment; every use site is guarded by HAVE_GTP /
@@ -96,6 +97,7 @@ else:
     GTP_CONFIG = None
     get_rs_stream = None
     initialize_graph_wgrad_rings = None
+    make_graphed_callables_with_gtp = None
     preserve_gtp_prefetch_state = None
     set_cuda_graph_mempool = None
     track_gtp_capture_comms = None
@@ -3084,9 +3086,20 @@ class TECudaGraphHelper:
             else:
                 rng_context = nullcontext()
             with rng_context, capture_constants(self):
-                graphs = make_graphed_callables(
-                    tuple(self.flattened_callables), sample_args, **kwargs
+                callables = tuple(self.flattened_callables)
+                gtp_active = HAVE_GTP and any(
+                    getattr(param, "is_gtp_weight_remat", False)
+                    for layer in callables
+                    for param in layer.parameters()
                 )
+                if gtp_active:
+                    if self.config.delay_wgrad_compute:
+                        raise ValueError("GTP TE graphs do not support delayed weight gradients")
+                    graphs = make_graphed_callables_with_gtp(
+                        make_graphed_callables, callables, sample_args, **kwargs
+                    )
+                else:
+                    graphs = make_graphed_callables(callables, sample_args, **kwargs)
             # TE can rebind sample tensors while optimizing buffer reuse. Validate
             # and retain the final surfaces, rather than the pre-capture inputs.
             self._validate_mhc_static_hidden_inputs(sample_args)

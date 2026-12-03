@@ -1116,6 +1116,67 @@ class TestGTPGradAccumHook:
         _requires_multi_gpu(4)
         _run_distributed(_worker_main_grad_updated_after_bwd, 4)
 
+    def test_new_reduce_scatter_does_not_inherit_previous_finalization(self, monkeypatch):
+        """A graph-finalized RS must not suppress the following eager RS's gradient."""
+        ready = []
+
+        class Event:
+            def wait(self):
+                pass
+
+        class Param:
+            def __init__(self):
+                self.main_grad = torch.zeros(1)
+                self._wgrad_accum_buf = None
+                self._wgrad_rs_handle = None
+                self._already_finalized = True
+                self.prev_w = object()
+                self.next_w = None
+                self._rs_ticket = object()
+                self.rs_event = Event()
+                self._debug_name = "weight"
+
+            @property
+            def _weights(self):
+                return [self]
+
+            def _reduce_scatter(self, wgrads, async_op, nvtx_label):
+                return None, object(), []
+
+            def _wait_reduce_scatter(self):
+                pending = self._wgrad_rs_handle is not None
+                self._wgrad_rs_handle = None
+                return pending
+
+            _drain_next_w_reduce_scatter = GTPShardedParam._drain_next_w_reduce_scatter
+
+            @staticmethod
+            def _handle_megatron_grad_accum(param):
+                ready.append(param)
+
+        class Cache:
+            def get(self, ticket):
+                return torch.tensor([3.0])
+
+            def release(self, ticket):
+                pass
+
+        monkeypatch.setattr(gtp_module.GTP_CONFIG, "async_reduction", True)
+        monkeypatch.setattr(
+            gtp_module, "GTPShardHandle", lambda handle, shards, reduce_scatter: handle
+        )
+        monkeypatch.setattr(gtp_module, "nvtx_range_push", lambda label: None)
+        monkeypatch.setattr(gtp_module, "nvtx_range_pop", lambda label: None)
+        monkeypatch.setattr(gtp_module, "get_global_GTP_cache", Cache)
+        param = Param()
+        GTPShardedParam.wgrad_reduce_scatter(param, torch.ones(1), nvtx_label="next_backward")
+        predecessor = Param()
+        predecessor.next_w = param
+        predecessor._drain_next_w_reduce_scatter()
+
+        torch.testing.assert_close(param.main_grad, torch.tensor([3.0]))
+        assert ready == [param]
+
 
 # ---------------------------------------------------------------------------
 # wait_async_comms(finalize_after_drain=True) inline-accumulation fallback
