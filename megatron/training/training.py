@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Optimizer-state offload lifecycle adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# revision 6564c4a7f2b5d9ce506737770f8c8520bb823ffa (BSD-3-Clause; see LICENSE).
 
 """Pretrain utilities."""
 
@@ -2968,6 +2970,8 @@ def setup_model_and_optimizer(
     build_optimizer = not cfg.validation.skip_train and not (
         run_train_loop_without_updates and not cfg.checkpoint.load_optim
     )
+    if build_optimizer:
+        cfg.validate_optimizer_state_offload()
     wrap_with_ddp = build_optimizer
 
     if has_nvidia_modelopt:
@@ -3443,6 +3447,35 @@ def _get_model_pg_collection(
     return pg_collection
 
 
+def _configure_optimizer_state_offload(config, optimizer):
+    """Install one state-prefetch hook while preserving the caller's grad finalizer."""
+    optimizer_config = getattr(optimizer, "config", None)
+    enabled = bool(
+        getattr(optimizer_config, "chunked_optimizer_state_offload", False)
+        and getattr(optimizer_config, "optimizer_state_offload_fraction", 1.0) > 0.0
+    )
+    finalizer = getattr(config, "finalize_model_grads_func", None)
+    previous_optimizer = getattr(finalizer, "_state_offload_optimizer", None)
+    if previous_optimizer is optimizer and enabled:
+        return True
+    base_finalizer = getattr(finalizer, "_state_offload_base_finalizer", finalizer)
+    if not enabled:
+        if previous_optimizer is not None:
+            config.finalize_model_grads_func = base_finalizer
+        return False
+    if base_finalizer is None:
+        base_finalizer = finalize_model_grads
+
+    def finalize_with_state_prefetch(*args, **kwargs):
+        optimizer.prefetch_optimizer_state_for_gradient_finalization()
+        return base_finalizer(*args, **kwargs)
+
+    finalize_with_state_prefetch._state_offload_optimizer = optimizer
+    finalize_with_state_prefetch._state_offload_base_finalizer = base_finalizer
+    config.finalize_model_grads_func = finalize_with_state_prefetch
+    return True
+
+
 def train_step(
     forward_step_func,
     data_iterator,
@@ -3473,6 +3506,23 @@ def train_step(
     cfg = get_run_config()
     timers = get_timers()
 
+    optimizer_instances = getattr(optimizer, "chained_optimizers", [optimizer])
+    mxfp8_overlap_optimizers = [
+        optim_instance
+        for optim_instance in optimizer_instances
+        if (
+            isinstance(optim_instance, DistributedOptimizer)
+            and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
+            and optim_instance.ddp_config.overlap_param_gather
+        )
+    ]
+    chunked_state_offload = _configure_optimizer_state_offload(config, optimizer)
+    sync_before_master_offload = (
+        chunked_state_offload
+        and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
+    )
+    delay_master_offload = chunked_state_offload and bool(mxfp8_overlap_optimizers)
+
     # OTel: set up per-step sub-span support.
     _otel_step_tracer = None
     if _otel_sg_enabled('forward_backward') or _otel_sg_enabled('optimizer'):
@@ -3497,12 +3547,26 @@ def train_step(
     save_dgrads_in_this_iteration = (checkpoint.save_dgrads_interval is not None and
                                      (iteration + 1) % checkpoint.save_dgrads_interval == 0)
     while rerun_state_machine.should_run_forward_backward(rerun_data_iterator):
+        # Keep masters resident until any FP8 parameter gather/staging has consumed them.
+        if chunked_state_offload and not sync_before_master_offload:
+            optimizer.offload_optimizer_state_for_forward(
+                offload_master=not delay_master_offload
+            )
+
         # Set grad to zero.
         for model_chunk in model:
             model_chunk.zero_grad_buffer()
             # If saving main_grads in this iteration, then all-reduce instead of reduce-scatter.
             model_chunk.force_all_reduce = save_wgrads_in_this_iteration
         optimizer.zero_grad()
+
+        if sync_before_master_offload:
+            # Compact LayerWise FP8 gathers read FP32 masters after shared grad reset.
+            optimizer.ensure_master_weights_for_pre_forward_param_sync()
+            optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
+            optimizer.offload_optimizer_state_for_forward(
+                offload_master=not delay_master_offload
+            )
 
         if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
             # Distillation shape-adjust reads parallel_state; only for modelopt-enabled runs.
@@ -3532,16 +3596,6 @@ def train_step(
         # A model component's DDP config may differ from the global args. Check the
         # DistributedOptimizer config that owns the buffers and hooks; non-overlapped
         # optimizers stage during optimizer.step().
-        optimizer_instances = getattr(optimizer, 'chained_optimizers', [optimizer])
-        mxfp8_overlap_optimizers = [
-            optim_instance
-            for optim_instance in optimizer_instances
-            if (
-                isinstance(optim_instance, DistributedOptimizer)
-                and optim_instance.ddp_config.reuse_grad_buf_for_mxfp8_param_ag
-                and optim_instance.ddp_config.overlap_param_gather
-            )
-        ]
         if mxfp8_overlap_optimizers:
             # Check if forward_pre_hook is enabled by checking if hooks are registered.
             forward_pre_hook_enabled = len(model[0].remove_forward_pre_hook_handles) > 0
@@ -3573,6 +3627,10 @@ def train_step(
         else:
             scheduled_num_microbatches = get_num_microbatches()
             forward_backward_data_iterator = data_iterator
+
+        if delay_master_offload:
+            # Main parameters are staged; their FP32 masters can now leave the GPU.
+            optimizer.offload_optimizer_state_for_forward()
 
         # Forward pass.
         if save_activations_in_this_iteration:

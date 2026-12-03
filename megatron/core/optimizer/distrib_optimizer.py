@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 6564c4a7f2b5d9ce506737770f8c8520bb823ffa; license: BSD-3-Clause.
 
 """Megatron distributed optimizer."""
 
@@ -841,6 +843,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             distributed_optimizer_instance_id (int): Unique identifier for the
                 distributed optimizer instance.
         """
+        if config.chunked_optimizer_state_offload and config.optimizer_state_offload_fraction > 0.0:
+            for chunk in model_chunks or ():
+                config.validate_state_offload_runtime(
+                    cuda_graph_impl=getattr(get_model_config(chunk), "cuda_graph_impl", "none"),
+                    use_megatron_fsdp=getattr(
+                        getattr(chunk, "ddp_config", None), "use_megatron_fsdp", False
+                    ),
+                )
 
         if has_config_logger_enabled(config):
             log_config_to_disk(config, locals(), prefix=type(self).__name__)
@@ -988,6 +998,43 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
         self._embedding_min_norm_states = self._build_embedding_min_norm_states()
+
+        if (
+            self.config.chunked_optimizer_state_offload
+            and self.config.optimizer_state_offload_fraction > 0.0
+        ):
+            separate_master_params = []
+            optimizer_owned_master_dtypes = {}
+            if bool(getattr(self.optimizer, "master_weights", False)):
+                # Precision-aware FusedAdam creates optimizer-owned masters for every
+                # optimizer parameter, including native-fp32 DistributedOptimizer shards.
+                for group in itertools.chain(self.shard_float16_groups, self.shard_fp32_groups):
+                    for param in group:
+                        if not isinstance(param, torch.Tensor):
+                            continue
+                        master_dtype = (
+                            torch.int16
+                            if self.config.store_param_remainders and param.dtype == torch.bfloat16
+                            else self.config.main_params_dtype
+                        )
+                        optimizer_owned_master_dtypes[param] = master_dtype
+            else:
+                separate_master_params = [
+                    param
+                    for group in self.shard_fp32_from_float16_groups
+                    for param in group
+                    if isinstance(param, torch.Tensor)
+                ]
+            state_dtypes = (
+                (self.config.exp_avg_dtype, self.config.exp_avg_sq_dtype)
+                if self.config.use_precision_aware_optimizer
+                else (torch.float32, torch.float32)
+            )
+            self.enable_chunked_optimizer_state_offload(
+                master_params=separate_master_params,
+                state_dtypes=state_dtypes,
+                optimizer_owned_master_dtypes=optimizer_owned_master_dtypes,
+            )
 
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
@@ -1350,9 +1397,16 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                     v["step"] = step.detach().clone()
 
         # Optimizer.
-        self.optimizer.load_state_dict(
-            {"state": state_dict_state, "param_groups": state_dict_param_groups}
-        )
+        optimizer_state_dict = {"state": state_dict_state, "param_groups": state_dict_param_groups}
+        if self._optimizer_state_offloader is None:
+            self.optimizer.load_state_dict(optimizer_state_dict)
+        else:
+            # The distributed checkpoint path has already allocated selected tensor
+            # states on CPU. Avoid Optimizer.load_state_dict's automatic cast to the
+            # parameter device, which would recreate the complete state on CUDA.
+            self._optimizer_state_offloader.load_state_dict_without_device_cast(
+                optimizer_state_dict
+            )
 
         # Grad scaler.
         if 'grad_scaler' not in state_dict:
@@ -1816,6 +1870,14 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
         Regular state dict parameters are saved on DP rank 0 and loaded on all ranks.
         """
+        if self._optimizer_state_offloader is not None:
+            if is_loading:
+                self._optimizer_state_offloader.initialize_state_for_loading(
+                    self.init_state_fn, self.config
+                )
+            else:
+                self._optimizer_state_offloader.synchronize_for_checkpoint()
+
         if sharding_type is not None:
             log_single_rank(
                 logger,
@@ -1882,7 +1944,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
                 for k, v in state_dict.items()
             }
 
-        if is_loading:
+        if is_loading and self._optimizer_state_offloader is None:
             # Call the distributed optimizer's specialized load_state_dict(),
             # which conditionally skips re-allocating the optimizer's state if
             # already initialized, which in turn reduces memory fragmentation.
@@ -3191,6 +3253,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         buffer, this method is responsible for copying the updated params
         from the main shards into the correct position in the grad buffer.
         """
+        self.ensure_master_weights_for_param_sync()
         if self.is_stub_optimizer:
             return
 
@@ -3315,6 +3378,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param buffer is not mapped to model params for MXFP8 case.
 
         """
+        self.ensure_master_weights_for_param_sync()
         if self.ddp_config.use_megatron_fsdp:
             raise NotImplementedError(
                 "_copy_main_params_to_param_buffer not supported for Megatron-FSDP."
@@ -3336,11 +3400,22 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
 
                 shard_param_buffer.copy_(shard_main_param)
 
-        # Staging params into the DDP param buffer invalidates any prior "already
-        # dispatched" state. The next forward pre-hook must run post-sync cleanup,
-        # especially when MXFP8 reuses grad_data as the param AG buffer.
+        # Staging params into this optimizer's DDP param buffers invalidates their prior
+        # "already dispatched" state. The next forward pre-hook must run post-sync cleanup,
+        # especially when MXFP8 reuses grad_data as the param AG buffer. Bucket groups of other
+        # optimizers on the same model chunk keep theirs: e.g. LayerWise groups published
+        # before their master weights were offloaded must not gather again.
+        own_buckets = {id(bucket) for buffer in self.buffers for bucket in buffer.buckets}
         for model_chunk in self.model_chunks:
-            model_chunk.reset_param_sync_dispatch_state()
+            model_chunk.reset_param_sync_dispatch_state(
+                bucket_groups=[
+                    bucket_group
+                    for bucket_group in (
+                        model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
+                    )
+                    if any(id(bucket) in own_buckets for bucket in bucket_group.buckets)
+                ]
+            )
 
     @staticmethod
     def _normalize_state_dict_for_grouped_params(state_dict_flat, model_chunk):
@@ -3527,6 +3602,7 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         the model params. This copy does not make use of the grad buffer as
         an intermediary.
         """
+        self.ensure_master_weights_for_param_sync()
         if isinstance(self.optimizer, HybridDeviceOptimizer):
             self.optimizer.update_fp32_param_by_new_param()
             return

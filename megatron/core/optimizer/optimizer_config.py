@@ -1,8 +1,13 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 6564c4a7f2b5d9ce506737770f8c8520bb823ffa; license: BSD-3-Clause.
+# Hybrid Muon dispatch ported from (Apache-2.0):
+# https://github.com/fanshiqing/Megatron-LM/commit/6c77e623b582b024a3a6434ce62223b0a7b20fc0
 
 import fnmatch
 import logging
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Tuple, Union
 
@@ -168,6 +173,25 @@ def resolve_layer_wise_distributed_optimizer(
             )
         return optimizer, False
     return optimizer, bool(use_layer_wise_distributed_optimizer or use_distributed_optimizer)
+
+
+def muon_effective_expert_tp_mode(config) -> str:
+    """NS mode the routed MoE expert weights run under: ``muon_expert_tp_mode`` when set,
+    otherwise ``muon_tp_mode``.
+
+    Accepts any object carrying the two attributes (an OptimizerConfig or the parsed training
+    args), so the CLI validation and the optimizer builders share this one definition.
+    """
+    return getattr(config, 'muon_expert_tp_mode', None) or getattr(
+        config, 'muon_tp_mode', 'duplicated'
+    )
+
+
+def muon_modes_are_hybrid(config) -> bool:
+    """Whether dense and expert weights run DIFFERENT NS modes, so the Muon builder keeps the
+    two weight families in separate base optimizers (see
+    ``megatron.core.optimizer._get_megatron_emerging_optimizer``)."""
+    return muon_effective_expert_tp_mode(config) != getattr(config, 'muon_tp_mode', 'duplicated')
 
 
 @dataclass
@@ -359,7 +383,27 @@ class OptimizerConfig:
     stages scatter the result back to the original shards. layer_sharded requires
     optimizer='muon', the layer-wise distributed optimizer path and muon_split_qkv=False
     (split-QKV Newton-Schulz is not implemented on the layer-sharded path); validate_run
-    checks all three. Defaults to "duplicated"."""
+    checks all three. Works with chunked_optimizer_state_offload: the optimizer is then
+    stepped once per state chunk, each chunk's weights are routed to NS homes balanced
+    within that chunk, and the exchange buffers are bounded by the chunk size. Defaults to
+    "duplicated"."""
+
+    muon_expert_tp_mode: Optional[str] = None
+    """NS mode for the routed MoE expert weights. None (default): expert weights follow
+    muon_tp_mode. Any muon_tp_mode value gives the expert weights their own mode — e.g.
+    muon_tp_mode='auto' with muon_expert_tp_mode='layer_sharded' runs the per-weight
+    duplicated/distributed cost model on dense weights while layer-sharding the MoE expert
+    weights, where the layer-sharded win concentrates (many identically shaped matrices per
+    NS home). When the effective modes differ, the optimizer builder keys the param groups
+    by the routed-expert marker (``param.expert_tp``, the semantic marker TensorParallelMuon
+    already keys its expert process groups on; not the expert-parallel communication flag,
+    so EP=1 experts count too) and constructs one base optimizer per weight family, on the
+    layer-wise path and on the plain Float16/FP32 path alike. Only optimizer='muon'
+    implements it; validate_run rejects an explicit value for every other optimizer, which
+    would silently apply muon_tp_mode to all weights. layer_sharded on either side needs the
+    layer-wise path; the split-QKV restriction is keyed to muon_tp_mode only, since expert
+    weights own no QKV. Requires num_experts when set explicitly (validate_args: a model
+    without expert weights has no expert bucket to route)."""
 
     muon_use_syrk: bool = False
     """Use the Triton SYRK kernel for the Gram matrix in Newton-Schulz iteration."""
@@ -368,16 +412,34 @@ class OptimizerConfig:
     """Additional scale factor for the muon update."""
 
     muon_ns_batch_size: int = 1
-    """Max number of same-shape matrices fused into one batched Newton-Schulz under
-    muon_tp_mode='layer_sharded', on each NS home or in a single-rank (GTP_remat x TP)
-    domain. MoE gives such a rank hundreds of identically shaped expert weights, where
-    the per-matrix loop is kernel-launch bound; batching trades transient memory for
-    fewer launches. Local NS inputs and updates are consumed one batch at a time. The
-    value is an upper bound per same-shape bucket, so a value above the matrix count
-    adds no memory. Batches of more than one use baddbmm instead of addmm and differ
-    from the per-matrix path by kernel-level rounding, so bitwise parity with duplicated
-    mode is lost; the default of 1 keeps the bit-exact path. Values > 1 require
-    emerging-optimizers >= 0.3.0."""
+    """Max number of same-shape matrices fused into one batched Newton-Schulz. Under
+    muon_tp_mode='layer_sharded' MoE assigns hundreds of identically shaped expert weights
+    to a single NS home, where the per-matrix loop is kernel-launch bound; batching trades a
+    transient stack of this many matrices for far fewer launches. Under
+    muon_tp_mode='duplicated' with GTP, same-shape GTP-sharded weights whose gathered matrix
+    carries no TP sharding are likewise stacked: the batch's GTP shards are all-gathered
+    with one collective instead of one per weight, and the per-matrix Newton-Schulz becomes
+    one batched call (bounded by muon_ns_batch_max_mb). The value is
+    an upper bound per same-shape bucket, so oversizing it is harmless. Batches of more than
+    one use baddbmm instead of addmm and differ from the per-matrix path by kernel-level
+    rounding, so bitwise parity with the unbatched step is lost; the default of 1 keeps the
+    bit-exact path. Values > 1 require emerging-optimizers >= 0.3.0."""
+
+    muon_ns_batch_max_mb: int = 2048
+    """Upper bound, in MiB, on the gathered fp32 momentum one batched Newton-Schulz of the
+    duplicated-GTP path stacks (muon_ns_batch_size matrices at most). It caps the transient
+    memory of the batch: the stacked shards, the (rank-major) gather buffer and its
+    per-weight reordering, the result, and the bf16 Newton-Schulz working set. Only
+    used when muon_ns_batch_size > 1 under
+    muon_tp_mode='duplicated'. Defaults to 2048."""
+
+    muon_ns_gather_ahead: int = 0
+    """Under muon_tp_mode='duplicated' with GTP and muon_ns_batch_size > 1: issue each batch's
+    all-gather this many batches ahead of the Newton-Schulz that consumes it, on a side
+    stream, so the gathers overlap the preceding batches' GEMMs; each batch in flight holds
+    one more gather buffer (bounded by muon_ns_batch_max_mb). 0 (default) gathers in order on
+    the compute stream. Same collectives in the same order on every rank, so the result is
+    unchanged; 1 is enough when a gather is shorter than a Newton-Schulz."""
 
     muon_concurrent_groups: bool = True
     """Run each param group's layer-sharded pipeline (exchange + Newton-Schulz + update)
@@ -476,6 +538,22 @@ class OptimizerConfig:
     pin_cpu_params: bool = True
     """If True, pin the optimizer parameters to CPU memory."""
 
+    chunked_optimizer_state_offload: bool = False
+    """Keep selected optimizer tensor states and master weights on CPU between updates."""
+
+    optimizer_state_offload_chunk_size_mb: int = 0
+    """Target GPU staging-window size for optimizer tensor state, in MiB.
+
+    Zero restores all selected tensor state together. Master weights are restored in one full
+    window and are not bounded by this value.
+    """
+
+    optimizer_state_offload_fraction: float = 1.0
+    """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
+
+    offload_optimizer_states: bool = False
+    """Deprecated alias for :attr:`chunked_optimizer_state_offload`."""
+
     ################
     # Miscellaneous
     ################
@@ -506,6 +584,17 @@ class OptimizerConfig:
 
     optimizer_cuda_graph: bool = False
     """If true, enables CUDA graph for optimizer step."""
+
+    def __post_init__(self):
+        """Consume the deprecated offload spelling without changing the default execution path."""
+        if self.offload_optimizer_states:
+            warnings.warn(
+                "offload_optimizer_states is deprecated; use chunked_optimizer_state_offload",
+                FutureWarning,
+                stacklevel=2,
+            )
+            self.chunked_optimizer_state_offload = True
+            self.offload_optimizer_states = False
 
     def validate(self) -> None:
         """Check optimizer-local settings without modifying the config."""
@@ -581,24 +670,39 @@ class OptimizerConfig:
         if self.muon_split_mla_qkv and not self.muon_split_qkv:
             raise ValueError("muon_split_mla_qkv requires muon_split_qkv=True.")
 
-        if self.muon_tp_mode == 'layer_sharded':
+        if self.muon_expert_tp_mode is not None and self.optimizer not in ('muon', 'dist_muon'):
+            # Only the muon entry builds one base optimizer per weight family; every other
+            # optimizer applies muon_tp_mode to all weights and would ignore the override.
+            raise ValueError(
+                f"muon_expert_tp_mode is only implemented for optimizer='muon' (got "
+                f"{self.optimizer!r}); other optimizers, including adaptive_muon, apply "
+                "muon_tp_mode to every weight and would silently ignore it."
+            )
+        # Expert weights follow muon_tp_mode unless muon_expert_tp_mode overrides it.
+        muon_expert_tp_mode = muon_effective_expert_tp_mode(self)
+        if 'layer_sharded' in (self.muon_tp_mode, muon_expert_tp_mode):
+            selector = (
+                "muon_tp_mode" if self.muon_tp_mode == 'layer_sharded' else "muon_expert_tp_mode"
+            ) + "='layer_sharded'"
             # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
             if self.optimizer not in ('muon', 'dist_muon'):
                 raise ValueError(
-                    f"muon_tp_mode='layer_sharded' requires optimizer='muon' (got "
-                    f"{self.optimizer!r}); other optimizers, including adaptive_muon, do not "
-                    "implement layer sharding."
+                    f"{selector} requires optimizer='muon' (got {self.optimizer!r}); other "
+                    "optimizers, including adaptive_muon, do not implement layer sharding."
                 )
             if not will_be_layer_wise:
                 raise ValueError(
-                    "muon_tp_mode='layer_sharded' requires the layer-wise distributed "
-                    "optimizer path (use_layer_wise_distributed_optimizer=True)."
+                    f"{selector} requires the layer-wise distributed optimizer path "
+                    "(use_layer_wise_distributed_optimizer=True)."
                 )
-            if self.muon_split_qkv:
-                raise ValueError(
-                    "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "
-                    "set muon_split_qkv=False."
-                )
+        # Keyed to the dense side only: split-QKV lives on TensorParallelMuon's path and
+        # expert weights own no QKV, so muon_tp_mode='auto' with
+        # muon_expert_tp_mode='layer_sharded' keeps dense QKV splitting available.
+        if self.muon_tp_mode == 'layer_sharded' and self.muon_split_qkv:
+            raise ValueError(
+                "muon_tp_mode='layer_sharded' does not implement split-QKV Newton-Schulz; "
+                "set muon_split_qkv=False."
+            )
 
         # Dtypes may still be CLI strings here; finalize_optimizer_config maps them to torch.dtype.
         fp32 = (torch.float32, 'fp32')
@@ -656,6 +760,79 @@ class OptimizerConfig:
                 "code path of this flag."
             )
 
+        used_deprecated_optimizer_state_offload = self.offload_optimizer_states
+        if self.offload_optimizer_states:
+            warnings.warn(
+                "offload_optimizer_states is deprecated; use "
+                "chunked_optimizer_state_offload instead. The deprecated option now enables "
+                "the replacement with its legacy-equivalent defaults: chunk size 0 and "
+                "offload fraction 1.0 unless those settings were explicitly changed.",
+                FutureWarning,
+                stacklevel=2,
+            )
+        chunked_optimizer_state_offload = (
+            self.chunked_optimizer_state_offload or self.offload_optimizer_states
+        )
+
+        assert (
+            self.optimizer_state_offload_chunk_size_mb >= 0
+        ), "optimizer_state_offload_chunk_size_mb must be non-negative"
+        assert (
+            0.0 <= self.optimizer_state_offload_fraction <= 1.0
+        ), "optimizer_state_offload_fraction must be in [0.0, 1.0]"
+
+        if chunked_optimizer_state_offload and self.optimizer_state_offload_fraction > 0.0:
+            # 'dist_muon' is the deprecated alias for muon + the layer-wise path.
+            is_muon = self.optimizer in ('muon', 'dist_muon')
+            if used_deprecated_optimizer_state_offload:
+                assert self.optimizer == 'adam', (
+                    "the deprecated --offload-optimizer-states alias currently supports only "
+                    "Adam; use --chunked-optimizer-state-offload for supported Muon offload"
+                )
+            else:
+                assert (
+                    self.optimizer == 'adam' or is_muon
+                ), "chunked optimizer state offload currently supports Adam and Muon"
+
+            assert (
+                not self.optimizer_cpu_offload
+            ), "chunked_optimizer_state_offload and optimizer_cpu_offload are mutually exclusive"
+            assert (
+                not self.optimizer_cuda_graph
+            ), "chunked optimizer state offload does not support optimizer CUDA graphs"
+
+            if self.use_precision_aware_optimizer:
+                assert self.main_params_dtype in fp32, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "main_params_dtype=torch.float32"
+                )
+                supported_state_dtypes = (torch.float32, torch.bfloat16, 'fp32', 'bf16')
+                assert self.exp_avg_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_dtype to be torch.float32 or torch.bfloat16"
+                )
+                assert self.exp_avg_sq_dtype in supported_state_dtypes, (
+                    "chunked optimizer state offload with precision-aware optimizer requires "
+                    "exp_avg_sq_dtype to be torch.float32 or torch.bfloat16"
+                )
+
+            if is_muon:
+                assert (
+                    will_be_layer_wise
+                ), "Muon optimizer state offload requires LayerWiseDistributedOptimizer"
+                assert self.bf16, "Muon optimizer state offload currently requires bf16"
+                assert self.second_order_optimizer_grad_collective == "all-reduce", (
+                    "Muon optimizer state offload requires --second-order-optimizer-grad-collective=all-reduce to be "
+                    "selected so the compact LayerWise DDP layout is used"
+                )
+            else:
+                assert not self.use_layer_wise_distributed_optimizer, (
+                    "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"
+                )
+                assert (
+                    self.use_distributed_optimizer
+                ), "Adam optimizer state offload requires use_distributed_optimizer"
+
         if self.overlap_param_gather_with_optimizer_step:
             assert self.use_distributed_optimizer, (
                 '--overlap-param-gather-with-optimizer-step only supported with '
@@ -665,6 +842,34 @@ class OptimizerConfig:
                 self.overlap_param_gather
             ), 'Must use --overlap-param-gather-with-optimizer-step with --overlap-param-gather'
 
+    def validate_state_offload_runtime(
+        self,
+        *,
+        cuda_graph_impl: str = "none",
+        use_megatron_fsdp: bool = False,
+        ckpt_format: str | None = None,
+        saves_optimizer: bool = False,
+        loads_optimizer: bool = False,
+        async_save: bool = False,
+    ) -> None:
+        """Validate storage-lifetime constraints shared by CLI and typed training callers."""
+        if not self.chunked_optimizer_state_offload or self.optimizer_state_offload_fraction == 0.0:
+            return
+        if self.optimizer_cuda_graph or cuda_graph_impl == "full_iteration":
+            raise ValueError(
+                "chunked optimizer state offload does not support optimizer or full-iteration CUDA graphs"
+            )
+        if use_megatron_fsdp:
+            raise ValueError("chunked optimizer state offload does not support Megatron-FSDP")
+        if (saves_optimizer or loads_optimizer) and ckpt_format != "torch_dist":
+            raise ValueError(
+                "chunked optimizer state offload requires torch_dist optimizer checkpoint I/O"
+            )
+        if saves_optimizer and async_save:
+            raise ValueError(
+                "chunked optimizer state offload does not support async optimizer saves"
+            )
+
     def validate_run(
         self,
         *,
@@ -673,6 +878,7 @@ class OptimizerConfig:
         ckpt_format: str | None,
     ) -> None:
         """Check settings shared with DDP and checkpointing without modifying them."""
+        self.validate_state_offload_runtime(use_megatron_fsdp=ddp_config.use_megatron_fsdp)
         if self.optimizer_cpu_offload:
             assert not ddp_config.fp8_param_gather or self.fp8_recipe == "delayed", (
                 "When `--fp8-param-gather` is enabled, the optimizer cpu offload "

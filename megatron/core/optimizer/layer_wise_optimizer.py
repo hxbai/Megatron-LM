@@ -1,4 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 6564c4a7f2b5d9ce506737770f8c8520bb823ffa; license: BSD-3-Clause.
 
 import logging
 import math
@@ -38,6 +40,7 @@ from .param_layout import (
     FullParamLayout,
     PerBufferParamLayout,
     bucket_end_divisor,
+    newton_schulz_cost,
     pad_param_start,
     pad_to_divisor,
 )
@@ -252,6 +255,31 @@ def _fold_replica_id(replica_id, key, gtp_fold: Dict[str, Tuple[int, int]]):
     return rid
 
 
+def _full_matrix_shape(param: torch.nn.Parameter) -> Tuple[int, int]:
+    """Shape of a 2-D param after its GTP all-gather (GTP always shards along dim 0)."""
+    m, n = param.shape
+    if getattr(param, 'is_gtp_weight_remat', False):
+        m *= getattr(param, 'gtp_remat_size', 1)
+    return m, n
+
+
+def _is_offloadable_muon(raw_optimizer) -> bool:
+    """Whether the chunked optimizer-state offload may drive this Muon instance.
+
+    The chunk planner assumes exactly the state schema of ``TensorParallelMuon``: one fp32
+    full-size ``momentum_buffer`` per param. ``LayerShardedMuon`` keeps that schema (it only
+    changes where Newton-Schulz runs and how the shards get there) and its ``step`` works
+    on whatever ``param_groups`` it is given, which is what the per-chunk stepping needs.
+    Other subclasses (``TensorParallelAdaptiveMuon`` adds second-moment state) are rejected
+    by exact type rather than ``isinstance`` so a new subclass cannot slip in with an
+    unplanned state window.
+    """
+    from .emerging_optimizers import TensorParallelMuon
+    from .layer_sharded_muon import LayerShardedMuon
+
+    return type(raw_optimizer) in (TensorParallelMuon, LayerShardedMuon)
+
+
 class GraphedGradCopyFloat16Optimizer(Float16OptimizerWithFloat16Params):
     """Float16 optimizer whose gradient conversion replays in the training graph's pool.
 
@@ -375,11 +403,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             """
             if param.dim() != 2:
                 return param.data.nelement()
-            m, n = param.data.shape
-            if getattr(param, 'is_gtp_weight_remat', False):
-                m = m * getattr(param, 'gtp_remat_size', 1)
-            small = min(m, n)
-            return m * n * small
+            return newton_schulz_cost(*_full_matrix_shape(param))
 
         def _emit_bucket(
             chunk_params: List[torch.nn.Parameter], shared_embedding: bool = False
@@ -581,23 +605,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         Returns:
             Dict mapping ``id(param)`` -> ``(g_home, t_home)``.
         """
-        from megatron.core.optimizer.layer_sharded_muon import ParamSharding
+        from megatron.core.optimizer.layer_sharded_muon import assign_ns_homes_lpt
 
-        num_bins = gtp_remat_size * tp_size
-        candidates = [
-            (spec.ns_cost, p)
-            for p, spec in zip(params, specs)
-            if spec.sharding is not ParamSharding.REPLICATED
-        ]
-        candidates.sort(key=lambda c: -c[0])  # stable: equal costs keep param order
-        bin_cost = [0] * num_bins
-        assignment = {}
-        for cost, p in candidates:
-            min_bin = min(range(num_bins), key=lambda b: bin_cost[b])
-            # Bin b -> (g_home, t_home) = (b // tp_size, b % tp_size).
-            assignment[id(p)] = (min_bin // tp_size, min_bin % tp_size)
-            bin_cost[min_bin] += cost
-        return assignment
+        # The same LPT LayerShardedMuon runs per step() call under chunked offload; one
+        # implementation so the two balancing paths cannot drift apart.
+        by_index = assign_ns_homes_lpt(specs, gtp_remat_size, tp_size)
+        return {id(params[i]): home for i, home in by_index.items()}
 
     @staticmethod
     def compute_full_param_layout(
@@ -685,6 +698,14 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             init_state_fn_list: List of init state functions.
             model_chunks: DDP-wrapped model chunks.
         """
+        if config.chunked_optimizer_state_offload and config.optimizer_state_offload_fraction > 0.0:
+            for chunk in model_chunks or ():
+                config.validate_state_offload_runtime(
+                    cuda_graph_impl=getattr(get_model_config(chunk), "cuda_graph_impl", "none"),
+                    use_megatron_fsdp=getattr(
+                        getattr(chunk, "ddp_config", None), "use_megatron_fsdp", False
+                    ),
+                )
 
         self.pg_collection = pg_collection
         self.grad_stats_parallel_group = getattr(pg_collection, 'intra_dist_opt', None)
@@ -750,6 +771,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         # Fall back to OptimizerConfig only for direct construction without model chunks.
         sync_config = self.ddp_config if self.ddp_config is not None else config
         self.overlap_param_gather = sync_config.overlap_param_gather
+        self._configure_optimizer_state_offload_sync(config, sync_config)
         # Who publishes the LayerWise params after the step. True: DDP bucket groups, which
         # all-gather the padded layout's parameter buffer (whose views the step updated in
         # place) or the compact layout's variable-size gather staged in grad_data. False: the
@@ -792,6 +814,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     == "full_iteration"
                     and not config.optimizer_cuda_graph
                     and not config.optimizer_cpu_offload
+                    and not (
+                        config.chunked_optimizer_state_offload
+                        and config.optimizer_state_offload_fraction > 0.0
+                    )
                 ):
                     wrapper = GraphedGradCopyFloat16Optimizer
                 optimizers[i] = wrapper(
@@ -800,6 +826,65 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 # Whole-param layouts publish quantized params as Q(bf16(master)) (see
                 # allgather_params); the step's master-to-model copy matches that.
                 optimizers[i].quantize_from_bf16_master = self.param_layout != 'padded'
+                optimizers[i]._layer_wise_non_distopt_child = True
+
+            if (
+                config.chunked_optimizer_state_offload
+                and config.optimizer_state_offload_fraction > 0.0
+            ):
+                from .emerging_optimizers import offload_chunk_partition_key
+
+                # The offload lifecycle (pre-forward master restore, forced LayerWise gather,
+                # master offload) is wired for the compact layout, whose fp8 gather stages from
+                # the fp32 masters. The padded layout all-gathers the DDP param buffer the
+                # step updated in place and has no such staging point, so reject it here as
+                # well as in OptimizerConfig.
+                if self.param_layout == 'padded':
+                    raise ValueError(
+                        "Muon chunked optimizer-state offload requires the compact LayerWise "
+                        "layout (second_order_optimizer_grad_collective=all-reduce); got the padded layout."
+                    )
+
+                offload_children = []
+                state_dtypes = (torch.float32,)
+                for optimizer in optimizers:
+                    if optimizer.optimizer is None:
+                        continue
+                    # The chunk planner assumes exactly the state schema of TensorParallelMuon:
+                    # one fp32 full-size momentum. Reject subclasses such as AdaptiveMuon rather
+                    # than silently underestimating their tensor-state window.
+                    raw_optimizer = optimizer.optimizer
+                    assert _is_offloadable_muon(raw_optimizer), (
+                        "LayerWise chunked optimizer state offload currently supports exactly "
+                        "TensorParallelMuon and LayerShardedMuon with one fp32 momentum tensor; got "
+                        f"{type(raw_optimizer).__name__}. Only Muon-managed parameter groups may "
+                        "be LayerWise optimizer children"
+                    )
+                    # Whole-parameter sharding can leave this rank with an optimizer object but
+                    # no locally owned Muon parameters. Preserve the no-offloader path for it.
+                    if not any(group["params"] for group in raw_optimizer.param_groups):
+                        continue
+                    master_params = [
+                        param for group in optimizer.fp32_from_float16_groups for param in group
+                    ]
+                    offload_children.append((optimizer, master_params))
+
+                for optimizer, master_params in offload_children:
+                    optimizer.enable_chunked_optimizer_state_offload(
+                        master_params=master_params,
+                        state_dtypes=state_dtypes,
+                        chunk_partition_key=offload_chunk_partition_key,
+                    )
+                    # The compact FP8 gather reads fp32 main_param directly. With overlap
+                    # enabled, force that gather at the next iteration boundary before
+                    # master D2H so masters are still absent during forward/backward.
+                    offloader = optimizer._optimizer_state_offloader
+                    optimizer.set_optimizer_state_offload_deferred_lifecycle(
+                        state_prefetch_to_step=offloader is not None,
+                        master_offload_for_param_sync=(
+                            offloader is not None and self._requires_pre_forward_offload_sync
+                        ),
+                    )
 
         self.tp_group = getattr(self.pg_collection, 'tp', None)
         self.expert_tp_group = getattr(self.pg_collection, 'expt_tp', self.tp_group)
@@ -816,6 +901,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             optimizer.expert_gtp_group = self.expert_gtp_group
 
         super().__init__(optimizers)
+
+        self._managed_optimizer_state_offload_indices = tuple(
+            index
+            for index, optimizer in enumerate(self.chained_optimizers)
+            if getattr(optimizer, '_optimizer_state_offloader', None) is not None
+        )
 
         # Assign self.model_chunks AFTER super().__init__: ChainedOptimizer.__init__
         # resets self.model_chunks to [] and then repopulates only from chained
@@ -903,8 +994,19 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     'LayerShardedMuon: no NS homes to assign (single-rank domains or '
                     'replicated params only); step() runs local Newton-Schulz.',
                 )
-            inner.set_group_process_groups(group_axes)
+            # The marker mapping keeps the domain resolution valid when the chunked
+            # optimizer-state offload steps the optimizer on per-chunk subsets of its param
+            # groups (positions change, the cloned groups keep their marker).
+            inner.set_group_process_groups(
+                group_axes, marker_process_groups={False: dense_axes, True: expert_axes}
+            )
             inner.set_param_ns_homes(assignment)
+            # Under chunked offload each step() call sees one state chunk: balance the NS
+            # homes within the call, not over the whole domain (see
+            # LayerShardedMuon.set_rebalance_homes_per_call).
+            inner.set_rebalance_homes_per_call(
+                getattr(opt, '_optimizer_state_offloader', None) is not None
+            )
 
     @staticmethod
     def _check_gtp_group_matches(params: list, specs: list, gtp_remat_group) -> None:
@@ -1402,6 +1504,56 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             expert_gtp_group=self.expert_gtp_group,
         )
 
+    def _configure_optimizer_state_offload_sync(self, config, sync_config) -> None:
+        """Keep collective participation independent of rank-local parameter ownership.
+
+        Compact quantized buckets stage from owners' FP32 masters. Even a rank owning no
+        Muon parameter must join their forced gather before peers offload those masters.
+        The effective DDP policy belongs to these buckets, not a sibling Adam optimizer.
+        """
+        self._requires_pre_forward_offload_sync = bool(
+            config.chunked_optimizer_state_offload
+            and config.optimizer_state_offload_fraction > 0.0
+            and sync_config.overlap_param_gather
+            and getattr(sync_config, "fp8_param_gather", False)
+        )
+
+    def optimizer_state_offload_requires_pre_forward_param_sync(self) -> bool:
+        """All ranks join the same compact gather, including ranks without local masters."""
+        return getattr(self, "_requires_pre_forward_offload_sync", False)
+
+    def _managed_optimizer_state_offload_child_indices(self) -> tuple[int, ...]:
+        """Return child indices that execute through a chunked state offloader."""
+
+        if (
+            not self.config.chunked_optimizer_state_offload
+            or self.config.optimizer_state_offload_fraction == 0.0
+        ):
+            return ()
+        return self._managed_optimizer_state_offload_indices
+
+    def prefetch_optimizer_state_for_gradient_finalization(self) -> None:
+        """Prefetch all masters and, unless an outer chain deferred it to the step, the managed
+        Muon child's first state chunk."""
+
+        self.prefetch_optimizer_master_weights_for_step()
+        if self._defer_optimizer_state_prefetch_to_step:
+            return
+        managed_indices = self._managed_optimizer_state_offload_child_indices()
+        if managed_indices:
+            self.chained_optimizers[managed_indices[0]].prefetch_optimizer_state_for_step()
+
+    def _before_child_step(self, optimizer_idx: int) -> None:
+        """Stage each managed child when it is reached, after the preceding child stepped."""
+
+        managed_indices = self._managed_optimizer_state_offload_child_indices()
+        if not managed_indices:
+            return
+        if optimizer_idx == 0:
+            self.chained_optimizers[managed_indices[0]].prefetch_optimizer_state_for_step()
+        elif optimizer_idx in managed_indices:
+            self.chained_optimizers[optimizer_idx].prefetch_optimizer_state_for_step()
+
     def _sync_unbuffered_model_params(self) -> None:
         """Gather owner-updated params when DDP bucket groups do not publish them.
 
@@ -1412,7 +1564,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             return
         self.allgather_params()
 
-    def start_param_sync_for_bucket_group_subset(self) -> None:
+    def start_param_sync_for_bucket_group_subset(self, force_sync: bool = False) -> None:
         """Trigger ``start_param_sync`` on LayerWise-managed bucket groups only.
 
         Walks each model chunk's dense + expert-parallel bucket groups and
@@ -1422,6 +1574,15 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         :meth:`DistributedDataParallel._start_bucket_group_param_sync` so FP8
         post-all-gather processing (and MXFP8 copy) still runs.
         """
+        # A forced pre-forward sync under chunked optimizer-state offload is the last gather
+        # that may read the fp32 masters before they move to CPU: pin those buckets so the
+        # regular DDP dispatch (e.g. the aligned VPP schedule) does not re-gather them until
+        # the next dispatch-state reset.
+        # getattr: duck-typed callers (unit tests) may not carry the offload query.
+        requires_pre_forward_sync = getattr(
+            self, "optimizer_state_offload_requires_pre_forward_param_sync", None
+        )
+        pin = force_sync and requires_pre_forward_sync is not None and requires_pre_forward_sync()
         for model_chunk in self.model_chunks:
             for bucket_group in (
                 model_chunk.bucket_groups + model_chunk.expert_parallel_bucket_groups
@@ -1429,7 +1590,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 if bucket_group.buckets and _bucket_is_managed_by_layer_wise_optimizer(
                     bucket_group.buckets[0]
                 ):
-                    model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=False)
+                    model_chunk._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
+                    if pin:
+                        bucket_group.param_gather_pinned_before_master_offload = True
 
     @torch.no_grad()
     def step_with_ready_grads(self) -> bool:

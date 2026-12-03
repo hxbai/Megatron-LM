@@ -483,6 +483,7 @@ class PretrainConfigContainer(ConfigContainerBase):
             use_torch_fsdp2=self.dist.use_torch_fsdp2,
             ckpt_format=self.checkpoint.ckpt_format,
         )
+        self.validate_optimizer_state_offload(optimizer)
         # A conversion run saves its optimizer under --ckpt-convert-format, which the check above
         # does not see. A skip_train run builds no optimizer, and --no-save-optim skips its state.
         if (
@@ -507,6 +508,25 @@ class PretrainConfigContainer(ConfigContainerBase):
             weight_decay=self.optimizer.weight_decay,
         )
         self._validate_data_section()
+
+    def validate_optimizer_state_offload(self, optimizer: OptimizerConfig | None = None) -> None:
+        """Check offload storage lifetimes for typed recipes and runtime setup."""
+        optimizer = self.optimizer if optimizer is None else optimizer
+        checkpoint = self.checkpoint
+        optimizer.validate_state_offload_runtime(
+            cuda_graph_impl=self.model.transformer.cuda_graph_impl,
+            use_megatron_fsdp=self.ddp.use_megatron_fsdp,
+            ckpt_format=checkpoint.ckpt_format,
+            saves_optimizer=checkpoint.save_optim,
+            loads_optimizer=checkpoint.load_optim,
+            async_save=checkpoint.async_save,
+        )
+        if checkpoint.ckpt_convert_format is not None:
+            optimizer.validate_state_offload_runtime(
+                ckpt_format=checkpoint.ckpt_convert_format,
+                saves_optimizer=checkpoint.save_optim,
+                async_save=checkpoint.async_save,
+            )
 
     def _validate_checkpoint(self) -> None:
         """Check the checkpoint format and optimizer policy against the sections that own the

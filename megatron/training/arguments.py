@@ -1,4 +1,8 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 6564c4a7f2b5d9ce506737770f8c8520bb823ffa; license: BSD-3-Clause.
+# Hybrid Muon dispatch ported from (Apache-2.0):
+# https://github.com/fanshiqing/Megatron-LM/commit/6c77e623b582b024a3a6434ce62223b0a7b20fc0
 
 """Megatron arguments."""
 
@@ -416,6 +420,44 @@ def validate_args(args, defaults={}):
 
     # Prep for checkpoint conversion. CheckpointConfig.validate() checks the prerequisites below;
     # the legacy argument copy keeps the derived flag for its remaining readers.
+    # Optimizer configuration normalizes the deprecated spelling. Include it here so
+    # cross-config validation still runs before that configuration is constructed.
+    if (
+        args.chunked_optimizer_state_offload or args.offload_optimizer_states
+    ) and args.optimizer_state_offload_fraction > 0.0:
+        if args.optimizer_state_offload_chunk_size_mb == 0:
+            warn_rank_0(
+                "optimizer state offload is enabled with chunk size 0, so all "
+                "selected optimizer tensor state is temporarily restored together. Set "
+                "--optimizer-state-offload-chunk-size-mb to a positive value to bound the "
+                "tensor-state GPU window. Selected master weights always use one full "
+                "restore window regardless of chunk size."
+            )
+        assert (
+            not args.use_megatron_fsdp
+        ), "chunked optimizer state offload does not support Megatron-FSDP"
+        if not args.no_save_optim or not args.no_load_optim:
+            assert args.ckpt_format == 'torch_dist', (
+                "chunked optimizer state offload requires --ckpt-format torch_dist when "
+                "optimizer state is saved or loaded because its sharded load hooks preserve "
+                "CPU canonical storage"
+            )
+        if not args.no_save_optim:
+            assert not args.async_save, (
+                "chunked optimizer state offload does not support --async-save when optimizer "
+                "state is saved because the background writer can retain tensors backed by "
+                "reusable pinned CPU buffers"
+            )
+        assert (
+            args.cuda_graph_impl != 'full_iteration'
+        ), "chunked optimizer state offload does not support full-iteration CUDA graphs"
+
+    if getattr(args, 'muon_expert_tp_mode', None) is not None:
+        assert args.optimizer in ('muon', 'dist_muon'), "--muon-expert-tp-mode requires Muon"
+        assert args.num_experts is not None and args.num_experts > 0, (
+            "--muon-expert-tp-mode requires routed experts (--num-experts)"
+        )
+
     if args.ckpt_convert_format is not None:
         args.exit_on_missing_checkpoint = True
 
@@ -2647,12 +2689,51 @@ def _add_regularization_args(parser):
                        'with all_to_all (same math as duplicated, no redundant NS); '
                        'requires --use-distributed-optimizer and --muon-no-split-qkv. See '
                        'OptimizerConfig.muon_tp_mode.')
-    group.add_argument('--muon-ns-batch-size', type=int, default=1,
-                       help='Max number of same-shape matrices fused into one batched '
-                       'Newton-Schulz on an NS home under --muon-tp-mode layer_sharded. '
-                       'The default of 1 keeps the bit-exact per-matrix path; raise '
-                       '(e.g. to 32) to cut kernel launches on MoE expert homes at '
-                       'the cost of bitwise parity (baddbmm vs addmm rounding).')
+    group.add_argument('--muon-expert-tp-mode', type=str, default=None,
+                       choices=['blockwise', 'duplicated', 'distributed', 'auto',
+                                'layer_sharded'],
+                       help='NS mode for expert-parallel weights. Default (unset): '
+                       'expert weights follow --muon-tp-mode. Set to give the expert '
+                       'domain its own mode — e.g. --muon-tp-mode auto '
+                       '--muon-expert-tp-mode layer_sharded runs the per-weight '
+                       'cost model on dense weights while layer-sharding the MoE '
+                       'expert weights. When the modes differ, the optimizer builder '
+                       'keeps dense/expert buckets separate and constructs one base '
+                       'optimizer per bucket. Requires --num-experts when set; only '
+                       '--optimizer muon implements it. See '
+                       'OptimizerConfig.muon_expert_tp_mode.')
+    group.add_argument(
+        '--muon-ns-batch-size',
+        type=int,
+        default=1,
+        help='Max number of same-shape matrices fused into one batched '
+        'Newton-Schulz: on an NS home under --muon-tp-mode layer_sharded, '
+        'or, under --muon-tp-mode duplicated with GTP, across GTP-sharded '
+        'weights whose gathered matrix has no TP sharding (one all-gather per '
+        'batch instead of one per weight). The default of 1 keeps '
+        'the bit-exact per-matrix path; raise (e.g. to 32) to cut kernel '
+        'launches on MoE expert weights at the cost of bitwise parity '
+        '(baddbmm vs addmm rounding). See OptimizerConfig.muon_ns_batch_size.',
+    )
+    group.add_argument(
+        '--muon-ns-batch-max-mb',
+        type=int,
+        default=2048,
+        help='Under --muon-tp-mode duplicated with --muon-ns-batch-size > 1, '
+        'cap in MiB on the gathered fp32 momentum one batched Newton-Schulz '
+        'stacks; bounds the transient memory of a batch (stack, gather buffer, '
+        'result, bf16 working set). Default 2048.',
+    )
+    group.add_argument(
+        '--muon-ns-gather-ahead',
+        type=int,
+        default=0,
+        help='Under --muon-tp-mode duplicated with --muon-ns-batch-size > 1, '
+        'issue each batch\'s all-gather this many batches ahead of its '
+        'Newton-Schulz on a side stream so the gathers overlap the GEMMs; '
+        'each batch in flight costs one more gather buffer. Default 0 '
+        '(gathers in order on the compute stream).',
+    )
     group.add_argument('--muon-use-syrk', action='store_true',
                        help='Use the Triton SYRK kernel for the symmetric-output '
                        'Newton-Schulz GEMMs in Muon (~1/3 off '
@@ -2759,6 +2840,44 @@ def _add_training_args(parser):
                        help='Optimizer function. '
                             'Note: dist_muon is deprecated; use --optimizer muon '
                             'with --use-distributed-optimizer instead.')
+    group.add_argument(
+        '--chunked-optimizer-state-offload',
+        action='store_true',
+        help='Keep selected optimizer tensor states and master weights in CPU memory between '
+        'updates. GPU tensor-state updates run in bounded chunks, while selected master '
+        'weights use one full restore window.',
+    )
+    group.add_argument(
+        '--optimizer-state-offload-chunk-size-mb',
+        type=int,
+        default=0,
+        help='Target size of each optimizer tensor-state staging buffer in MiB. Two buffers '
+        'can be live for overlap (roughly 2x this value per active offload manager). Zero '
+        'temporarily restores all selected tensor state for one full GPU update. A single '
+        'atomic parameter state may exceed this soft target and is reported at runtime. This '
+        'value does not bound the selected master-weight window, which is always restored in '
+        'full.',
+    )
+    group.add_argument(
+        '--optimizer-state-offload-fraction',
+        type=float,
+        default=1.0,
+        help='Fraction of optimizer parameter bundles to offload. Selected bundles always '
+        'include both tensor state and any separate master weight. This is distinct from '
+        '--optimizer-offload-fraction, which belongs to --optimizer-cpu-offload; the modes are '
+        'mutually exclusive. Zero disables optimizer state offload even when its flag is set.',
+    )
+    group.add_argument(
+        '--offload-optimizer-states',
+        action='store_true',
+        dest='offload_optimizer_states',
+        help='Deprecated spelling for --chunked-optimizer-state-offload. It automatically '
+        'enables the replacement; the legacy-equivalent settings are chunk size 0 and offload '
+        'fraction 1.0 unless new tuning arguments are supplied. '
+        'With a nonzero fraction, optimizer-state checkpoint I/O requires --ckpt-format '
+        'torch_dist, optimizer-state saves must be synchronous, and optimizer or full-iteration '
+        'CUDA graphs are unsupported.',
+    )
     group.add_argument('--optimizer-cpu-offload', action='store_true',
                        help='Offload optimizer state to CPU')
     group.add_argument('--optimizer-cuda-graph', action='store_true',

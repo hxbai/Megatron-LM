@@ -1,0 +1,194 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+"""Ordering between optimizer-state transfers, parameter staging, and backward."""
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from megatron.training import training
+
+
+@pytest.mark.parametrize(
+    "enabled,fraction,compact,mxfp8,expected",
+    [
+        (False, 1.0, False, False, ["zero-model", "zero-opt", "forward", "finalize"]),
+        (True, 0.0, False, False, ["zero-model", "zero-opt", "forward", "finalize"]),
+        (
+            True,
+            1.0,
+            False,
+            False,
+            ["offload-master", "zero-model", "zero-opt", "forward", "prefetch", "finalize"],
+        ),
+        (
+            True,
+            1.0,
+            True,
+            False,
+            [
+                "zero-model",
+                "zero-opt",
+                "ensure-master",
+                "sync",
+                "offload-master",
+                "forward",
+                "prefetch",
+                "finalize",
+            ],
+        ),
+        (
+            True,
+            1.0,
+            False,
+            True,
+            [
+                "offload-state",
+                "zero-model",
+                "zero-opt",
+                "stage",
+                "offload-master",
+                "forward",
+                "prefetch",
+                "finalize",
+            ],
+        ),
+        (
+            True,
+            1.0,
+            True,
+            True,
+            [
+                "zero-model",
+                "zero-opt",
+                "ensure-master",
+                "sync",
+                "offload-state",
+                "stage",
+                "offload-master",
+                "forward",
+                "prefetch",
+                "finalize",
+            ],
+        ),
+    ],
+)
+def test_train_step_orders_state_transfers(
+    monkeypatch, enabled, fraction, compact, mxfp8, expected
+):
+    events = []
+    config = SimpleNamespace(finalize_model_grads_func=lambda: events.append("finalize"))
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=enabled, optimizer_state_offload_fraction=fraction
+        ),
+        zero_grad=lambda: events.append("zero-opt"),
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: compact,
+        ensure_master_weights_for_pre_forward_param_sync=lambda: events.append("ensure-master"),
+        start_param_sync_for_bucket_group_subset=lambda **kw: events.append("sync"),
+        offload_optimizer_state_for_forward=lambda offload_master=True: events.append(
+            "offload-master" if offload_master else "offload-state"
+        ),
+        prefetch_optimizer_state_for_gradient_finalization=lambda: events.append("prefetch"),
+        chained_optimizers=[],
+    )
+
+    class DistributedOptimizer:
+        ddp_config = SimpleNamespace(
+            reuse_grad_buf_for_mxfp8_param_ag=True, overlap_param_gather=True
+        )
+
+        def _copy_main_params_to_param_buffer(self):
+            events.append("stage")
+
+    if mxfp8:
+        optimizer.chained_optimizers.append(DistributedOptimizer())
+    monkeypatch.setattr(training, "DistributedOptimizer", DistributedOptimizer)
+    checkpoint = SimpleNamespace(
+        **{
+            f"save_{name}_interval": None
+            for name in ("params", "activations", "tokens_per_expert", "wgrads", "dgrads")
+        }
+    )
+    monkeypatch.setattr(
+        training,
+        "get_run_config",
+        lambda: SimpleNamespace(checkpoint=checkpoint, train=SimpleNamespace(micro_batch_size=1)),
+    )
+    # Per-component DDP settings, not these deliberately disabled global flags, own staging.
+    monkeypatch.setattr(
+        training,
+        "get_args",
+        lambda: SimpleNamespace(
+            reuse_grad_buf_for_mxfp8_param_ag=False,
+            overlap_param_gather=False,
+            seq_length=8,
+            decoder_seq_length=None,
+        ),
+    )
+    monkeypatch.setattr(training, "get_timers", Mock())
+    monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+    monkeypatch.setattr(training, "_otel_sg_enabled", lambda *args: False)
+    monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+    monkeypatch.setattr(
+        training, "_forward_backward_grad_context", lambda args: (nullcontext(), False)
+    )
+    monkeypatch.setattr(
+        training,
+        "get_rerun_state_machine",
+        lambda: SimpleNamespace(should_run_forward_backward=lambda data: True),
+    )
+    monkeypatch.setattr(training.FullCudaGraphWrapper, "cuda_graph", {})
+    model = [
+        SimpleNamespace(
+            zero_grad_buffer=lambda: events.append("zero-model"),
+            remove_forward_pre_hook_handles={1: 1},
+        )
+    ]
+
+    class StopAfterBackward(Exception):
+        pass
+
+    def forward_backward(**kwargs):
+        events.append("forward")
+        config.finalize_model_grads_func()
+        raise StopAfterBackward
+
+    with pytest.raises(StopAfterBackward):
+        training.train_step(
+            None, iter([]), model, optimizer, None, config, forward_backward, iteration=0
+        )
+    assert events == expected
+
+
+def test_state_prefetch_preserves_custom_finalizer_and_replaces_optimizer():
+    finalizer = Mock(spec=lambda *args, **kwargs: None, return_value="result")
+    config = SimpleNamespace(finalize_model_grads_func=finalizer)
+
+    def make_optimizer():
+        return SimpleNamespace(
+            config=SimpleNamespace(chunked_optimizer_state_offload=True),
+            prefetch_optimizer_state_for_gradient_finalization=Mock(),
+        )
+
+    first, second = make_optimizer(), make_optimizer()
+    assert training._configure_optimizer_state_offload(config, first)
+    wrapper = config.finalize_model_grads_func
+    assert training._configure_optimizer_state_offload(config, first)
+    assert config.finalize_model_grads_func is wrapper
+    assert config.finalize_model_grads_func(1, force_all_reduce=True) == "result"
+    first.prefetch_optimizer_state_for_gradient_finalization.assert_called_once_with()
+    finalizer.assert_called_once_with(1, force_all_reduce=True)
+
+    assert training._configure_optimizer_state_offload(config, second)
+    config.finalize_model_grads_func(2)
+    first.prefetch_optimizer_state_for_gradient_finalization.assert_called_once_with()
+    second.prefetch_optimizer_state_for_gradient_finalization.assert_called_once_with()
+    assert finalizer.call_count == 2
+
+    # Reusing the config with offload disabled must remove the previous callback.
+    second.config.chunked_optimizer_state_offload = False
+    assert not training._configure_optimizer_state_offload(config, second)
+    assert config.finalize_model_grads_func is finalizer

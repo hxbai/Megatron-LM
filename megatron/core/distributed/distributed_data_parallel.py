@@ -1,4 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Optimizer-offload gather lifecycle adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# revision 6564c4a7f2b5d9ce506737770f8c8520bb823ffa (BSD-3-Clause; see LICENSE).
 
 import dataclasses
 import logging
@@ -709,11 +711,29 @@ class DistributedDataParallel(_BaseDataParallel):
                 return
 
         for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+            # The aligned pipeline schedule may revisit a LayerWise gather completed before
+            # master offload. Keep its published weights until reset: re-gathering would read
+            # the CPU-resident masters. Explicit sync/dispatch still requests a fresh gather.
+            if (
+                not force_sync
+                and not force_dispatch
+                and bucket_group.param_gather_pinned_before_master_offload
+                and bucket_group.param_gather_dispatched
+                and bucket_group.param_gather_handle is None
+            ):
+                continue
             self._start_bucket_group_param_sync(bucket_group, force_sync=force_sync)
 
-    def reset_param_sync_dispatch_state(self):
-        """Mark DDP param all-gathers as not dispatched for the next forward pre-hook."""
-        for bucket_group in self.bucket_groups + self.expert_parallel_bucket_groups:
+    def reset_param_sync_dispatch_state(self, bucket_groups=None):
+        """Invalidate parameter gathers after their buffers are restaged.
+
+        An optimizer sharing this model chunk passes only its own bucket groups so it does
+        not invalidate a sibling's completed gather before that sibling's master offload.
+        Omitting ``bucket_groups`` resets the whole model chunk.
+        """
+        if bucket_groups is None:
+            bucket_groups = self.bucket_groups + self.expert_parallel_bucket_groups
+        for bucket_group in bucket_groups:
             # A non-None handle means the previous all-gather is still in flight. Resetting only
             # the dispatch flag would create the invalid state
             # `param_gather_dispatched=False, param_gather_handle!=None` and could dispatch a
@@ -723,6 +743,7 @@ class DistributedDataParallel(_BaseDataParallel):
                 "parameter all-gather is still in flight."
             )
             bucket_group.param_gather_dispatched = False
+            bucket_group.param_gather_pinned_before_master_offload = False
 
     @_otel_trace_fn('communication', 'megatron.grad_sync.start')
     def start_grad_sync(self, *unused):

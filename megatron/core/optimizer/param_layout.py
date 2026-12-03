@@ -1,4 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 6564c4a7f2b5d9ce506737770f8c8520bb823ffa; license: BSD-3-Clause.
 
 """Parameter layout dataclasses for optimizer-driven buffer layout.
 
@@ -19,6 +21,16 @@ import torch
 def pad_to_divisor(value: int, divisor: int) -> int:
     """Round up ``value`` to the nearest multiple of ``divisor``."""
     return int(math.ceil(value / divisor) * divisor)
+
+
+def newton_schulz_cost(rows: int, cols: int) -> int:
+    """Cost estimate of orthogonalizing a ``rows x cols`` matrix: ``max * min^2``.
+
+    The dominant term of a Newton-Schulz iteration. The one cost model behind the layer-wise
+    shard layout, whole-param ownership and the layer-sharded Muon NS homes, so the three
+    balance the same quantity.
+    """
+    return rows * cols * min(rows, cols)
 
 
 def pad_param_start(param_start_index: int) -> int:

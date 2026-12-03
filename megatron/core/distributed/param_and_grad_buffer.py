@@ -1,4 +1,6 @@
 # Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Optimizer-offload gather lifecycle adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# revision 6564c4a7f2b5d9ce506737770f8c8520bb823ffa (BSD-3-Clause; see LICENSE).
 
 import fnmatch
 import functools
@@ -368,6 +370,9 @@ class _ParamAndGradBucketGroup:
         # Other metadata to keep track of collectives.
         self.param_gather_handle = None
         self.param_gather_dispatched = False
+        # LayerWise marks a completed pre-forward gather before offloading its masters.
+        # Keep those published params through schedule revisits until dispatch state resets.
+        self.param_gather_pinned_before_master_offload = False
         self.grad_reduce_handle = None
         # Per-iteration flag: True once finish_grad_sync has run this step. Lets a successor
         # bucket group early-drain its predecessor without the end-of-step finalize loop
@@ -538,6 +543,7 @@ class _ParamAndGradBucketGroup:
             dp_size = self.intra_distributed_optimizer_instance_size
             if dp_size == 1:
                 # Single-rank group (e.g., expt_dp_size == 1): no all-gather needed.
+                self.param_gather_pinned_before_master_offload = False
                 self.param_gather_dispatched = True
                 return
             local_rank = self.intra_distributed_optimizer_instance_rank
@@ -630,6 +636,7 @@ class _ParamAndGradBucketGroup:
                 self.param_gather_handle = None
         if force_sync and self.ddp_config.overlap_param_gather:
             self._post_param_sync()
+        self.param_gather_pinned_before_master_offload = False
         self.param_gather_dispatched = True
 
     def finish_param_sync(self, skip_next_bucket_dispatch: bool = False):
@@ -878,6 +885,7 @@ class _ParamAndGradBucketGroup:
         because it has no predecessor draining.
         """
         self.param_gather_dispatched = False
+        self.param_gather_pinned_before_master_offload = False
         # If overlap_grad_reduce is False, start (and finish) synchronous communication call here.
         if not self.ddp_config.overlap_grad_reduce:
             self.start_grad_sync(force_all_reduce=force_all_reduce)
