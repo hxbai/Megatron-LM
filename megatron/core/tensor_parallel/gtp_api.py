@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP correctness adaptations from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 019e0775b563e0a351dfa7bbacf00ef4d47c248a (BSD-3-Clause).
 
 """Generalized Tensor Parallelism (GTP) public API.
 
@@ -24,6 +26,7 @@ try:
         classify_gtp_remat_chains,
         configure_gtp_remat_from_recipe,
         dequantize_gtp_native_fp8,
+        finalize_gtp_forward_counts,
         get_ag_stream,
         get_graphed_chain_ids,
         get_rs_stream,
@@ -71,6 +74,7 @@ __all__ = [
     "classify_gtp_remat_chains",
     "configure_gtp_remat_from_recipe",
     "dequantize_gtp_native_fp8",
+    "finalize_gtp_forward_counts",
     "get_ag_stream",
     "get_graphed_chain_ids",
     "is_graphed_chain",

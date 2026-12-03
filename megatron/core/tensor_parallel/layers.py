@@ -1,4 +1,6 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP correctness adaptations from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 019e0775b563e0a351dfa7bbacf00ef4d47c248a (BSD-3-Clause).
 
 # Parts of the code here are adapted from PyTorch
 # repo: https://github.com/pytorch/pytorch
@@ -1098,6 +1100,8 @@ def linear_with_grad_accumulation_and_async_allreduce(
                 )
                 linear_with_grad_accumulation_and_async_allreduce.warned = True
 
+    if gtp_remat_size > 1 and weight.requires_grad:
+        weight.record_wgrad_forward()
     return LinearWithGradAccumulationAndAsyncCommunication.apply(*args)
 
 

@@ -2461,13 +2461,9 @@ _NO_CALCULATOR = object()
 
 
 class TestWgradAccumBatchScheduleGate:
-    """Pre-RS wgrad accumulation stays off when num_microbatches can change mid-run.
+    """Dynamic batch schedules can use current-window counts; pipeline chunks cannot."""
 
-    A rising consume count double-fires DDP grad-ready and drops that iteration's last
-    consume (see _is_last_expected_consume). CPU-only: the gate is decided at tagging time.
-    """
-
-    def _tag_output_layer(self, monkeypatch, schedule):
+    def _tag_output_layer(self, monkeypatch, schedule, pipeline_size=1):
         """Enabled flag for one output_layer param, under the calculator production builds."""
         from types import SimpleNamespace
 
@@ -2487,7 +2483,10 @@ class TestWgradAccumBatchScheduleGate:
         param = SimpleNamespace()
         try:
             gtp_module.tag_gtp_params_with_names(
-                SimpleNamespace(named_parameters=lambda: [("module.output_layer.weight", param)])
+                SimpleNamespace(
+                    named_parameters=lambda: [("module.output_layer.weight", param)],
+                    config=SimpleNamespace(pipeline_model_parallel_size=pipeline_size),
+                )
             )
         finally:
             nmb.destroy_num_microbatches_calculator()
@@ -2496,8 +2495,11 @@ class TestWgradAccumBatchScheduleGate:
     @pytest.mark.parametrize(
         "schedule, enabled",
         # "THRESHOLD:BS THRESHOLD:BS ..." is what --step-batch-size-schedule takes.
-        [(None, True), ("0:16 1000:32", False), (_NO_CALCULATOR, True)],
+        [(None, True), ("0:16 1000:32", True), (_NO_CALCULATOR, True)],
         ids=["fixed-batch", "step-schedule", "no-calculator"],
     )
     def test_gate(self, monkeypatch, schedule, enabled):
         assert self._tag_output_layer(monkeypatch, schedule) is enabled
+
+    def test_pipeline_keeps_per_consume_reduction(self, monkeypatch):
+        assert not self._tag_output_layer(monkeypatch, None, pipeline_size=2)

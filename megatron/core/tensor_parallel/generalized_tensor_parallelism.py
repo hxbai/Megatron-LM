@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP correctness adaptations from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 019e0775b563e0a351dfa7bbacf00ef4d47c248a (BSD-3-Clause).
 
 """Generalized Tensor Parallelism (GTP).
 
@@ -54,6 +56,7 @@ from megatron.core.tensor_parallel.gtp_symmetric_memory import (
     is_gtp_symm_pool_registered,
     symmetric_wgrad_pool,
 )
+from megatron.core.tensor_parallel.gtp_wgrad_accumulation import WgradAccumulationWindow
 from megatron.core.utils import ensure_params_ready, log_single_rank, resolve_gtp_pad_for_alignment
 
 logger = logging.getLogger(__name__)
@@ -111,9 +114,12 @@ except (ImportError, ModuleNotFoundError):
     nvtx_range_pop = nvtx_range_push = round_up_to_nearest_multiple = MagicMock()
     HAVE_TE = False
 
-# TE's name says fp8, but the flag it returns is set for BF16 activation recompute too (the
-# FP8-gated helper is `is_fp8_activation_recompute_enabled`). Alias it so call sites read right.
-in_activation_recompute_phase = in_fp8_activation_recompute_phase
+
+def in_activation_recompute_phase() -> bool:
+    """Recognize native checkpoint recomputation as well as Transformer Engine's phase."""
+    from megatron.core.tensor_parallel.random import is_activation_recomputing
+
+    return is_activation_recomputing() or (HAVE_TE and in_fp8_activation_recompute_phase())
 
 
 class GTPChain(str, Enum):
@@ -472,7 +478,7 @@ def _wgrad_pool_get(shape: tuple, dtype: torch.dtype, device) -> torch.Tensor:
     return buf
 
 
-# Weights owing a flush. Entries outlive an early flush: the fence is where the count is learned.
+# Active accumulation windows, including windows already reduced before the final fence.
 _GTP_PENDING_WGRAD_ACCUM: set = set()
 
 
@@ -488,18 +494,25 @@ def _collect_inflight_wgrad_reduce_scatters() -> None:
 
 
 def _close_wgrad_accumulation_windows() -> None:
-    """Reduce-scatter what is still accumulating, then learn each weight's consume count.
-
-    Most iterations flushed earlier; this catches iteration 1 and mispredicted counts.
-    """
-    if not _GTP_PENDING_WGRAD_ACCUM:
-        return
+    """Flush any remaining contributions and reset this iteration's forward counts."""
     for param in list(_GTP_PENDING_WGRAD_ACCUM):
-        param.flush_accumulated_wgrad()  # no-op if the last-consume trigger already flushed
-        # Learn AFTER any re-opened window, so an undercount self-corrects.
-        param._wgrad_accum_expected = param._wgrad_accum_consumes
-        param._wgrad_accum_consumes = 0
+        param.flush_accumulated_wgrad()
+        param._wgrad_accum_window.reset()
     _GTP_PENDING_WGRAD_ACCUM.clear()
+
+
+def finalize_gtp_forward_counts(model) -> None:
+    """Close output-head forward windows before the last non-pipeline backward.
+
+    Callers without an explicit boundary still reduce safely at the final GTP fence.
+    The fence remains required to reset counts even when reduction launches early.
+    """
+    models = model if isinstance(model, list) else [model]
+    for module in models:
+        for param in module.parameters():
+            if is_gtp_param(param) and param._can_accumulate_wgrad():
+                param._wgrad_accum_window.finish_forward()
+                _GTP_PENDING_WGRAD_ACCUM.add(param)
 
 
 def _wgrad_pool_put(buf: torch.Tensor, ready_event=None):
@@ -645,25 +658,15 @@ def update_gtp_config(**kwargs):
         setattr(GTP_CONFIG, key, value)
 
 
-def _num_microbatches_can_change() -> bool:
-    """True when num_microbatches can change mid-run (--step-batch-size-schedule)."""
-    # Lazy: a module-scope import here can silently flip HAVE_GTP to False.
-    from megatron.core import num_microbatches_calculator as nmb
-
-    calc = nmb._GLOBAL_NUM_MICROBATCHES_CALCULATOR
-    # Never initialized (unit tests): nothing can vary it.
-    return calc is not None and not isinstance(calc, nmb.ConstantNumMicroBatchesCalculator)
-
-
 def tag_gtp_params_with_names(model):
     """Populate _debug_name on every GTPShardedParam with its full dotted parameter name.
 
     Call once after model construction so the linking log prints human-readable names
     instead of raw tensor ids.
     """
-    # Off under a stepped batch schedule: a rising consume count double-fires grad-ready and
-    # drops a contribution (see _is_last_expected_consume).
-    accum_ok = not _num_microbatches_can_change()
+    # Pipeline chunks can synchronize before the global fence. Keep their per-use reductions
+    # until accumulation windows can be closed independently for each scheduled chunk.
+    accum_ok = getattr(getattr(model, "config", None), "pipeline_model_parallel_size", 1) == 1
     for name, param in model.named_parameters():
         if is_gtp_param(param):
             param._debug_name = name
@@ -1043,6 +1046,16 @@ def _gtp_native_fp8_subclass(base_cls: type) -> type:
             for k, v in vars(GTPShardedParam).items()
             if k not in _GTP_SUBCLASS_SKIP and k not in base_mro_names
         }
+
+        def detach(self):
+            # TE owns the storage detach semantics. Autograd aliases keep only a reference to
+            # the live GTP owner, never a snapshot of its async handles or chain links.
+            alias = base_cls.detach(self)
+            alias.__class__ = type(self)
+            alias._gtp_saved_weight_owner = getattr(self, "_gtp_saved_weight_owner", self)
+            return alias
+
+        ns["detach"] = detach
         # Share the (class-level) prefetch chain-state dicts with GTPShardedParam.
         ns["_chain_state"] = GTPShardedParam._chain_state
         ns["_recompute_chain_state"] = GTPShardedParam._recompute_chain_state
@@ -1231,8 +1244,7 @@ def _init_gtp_runtime_attrs(obj):
     # Pre-RS wgrad accumulation (output_layer under MTP).
     obj._wgrad_accum_enabled = False  # static per-weight opt-in
     obj._wgrad_accum_buf = None  # the buffer being summed into; non-None == a flush is owed
-    obj._wgrad_accum_expected = 0  # consume count learned last iteration
-    obj._wgrad_accum_consumes = 0  # consumes so far this iteration
+    obj._wgrad_accum_window = WgradAccumulationWindow()
     # Chain identity (GRAPHED/UNGRAPHED). Defaults to UNGRAPHED; classify_gtp_chains(model)
     # walks the model at init (after set_cuda_graph_modules) and reclassifies on param name +
     # active cuda_graph_modules.
@@ -2392,6 +2404,21 @@ class GTPShardedParam(torch.nn.Parameter):
         if nvtx_label is None:
             nvtx_label = self._debug_name + ".bwd" + (".async" if async_op else ".sync")
 
+        # Native autograd (including embeddings) returns parameter-dtype gradients. Match
+        # DDP's configured accumulation precision before scaling or the collective rounds
+        # values that cannot be recovered by a later FP32 main_grad.add_.
+        wgrads = list(wgrads)
+        for index, (weight, gradient) in enumerate(zip(self._weights, wgrads)):
+            main_grad = getattr(weight, "main_grad", None)
+            if (
+                main_grad is not None
+                and main_grad.dtype == torch.float32
+                and gradient.dtype in (torch.float16, torch.bfloat16)
+            ):
+                promoted = _wgrad_pool_get(tuple(gradient.shape), torch.float32, gradient.device)
+                promoted.copy_(gradient)
+                wgrads[index] = promoted
+
         # MEAN reduce-scatter: pre-scale wgrad so the SUM collective yields the gtp_remat mean.
         self._prescale_wgrads_for_mean_rs(wgrads)
 
@@ -2576,7 +2603,7 @@ class GTPShardedParam(torch.nn.Parameter):
             # Identity, not just "accumulating": only a wgrad that IS the buffer was summed
             # into it. Anything else (autograd's own grad_output) must still reduce now.
             ret = None  # accumulation is single-weight; the batched shape is unreachable
-            if self._is_last_expected_consume():
+            if self._wgrad_accum_window.ready_to_reduce:
                 # Sum complete: fire the one RS HERE, with backward left to overlap it; at the
                 # end-of-backward drain it would be fully exposed.
                 self.flush_accumulated_wgrad(async_op=None)
@@ -2682,11 +2709,13 @@ class GTPShardedParam(torch.nn.Parameter):
     # ------------------------------------------------------------------
     def materialize_group_for_forward(self):
         """Protocol: all-gather the group's shard(s) for the forward GEMM."""
-        return self.all_gather_and_prefetch(fwd=True)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch(fwd=True)
 
     def materialize_group_for_backward(self, nvtx_label=None):
         """Protocol: re-materialize the group's weight(s) for the backward GEMMs."""
-        return self.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.all_gather_and_prefetch_bwd(nvtx_label=nvtx_label)
 
     def peek_group_for_forward(self):
         """Read the group's gathered forward weight(s) without consuming them in the chain.
@@ -2703,7 +2732,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def finalize_group_grads(self, wgrads, nvtx_label=None):
         """Protocol: reduce-scatter the group's freshly computed weight grad(s)."""
-        return self.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.wgrad_reduce_scatter(wgrads, nvtx_label=nvtx_label)
 
     def _can_accumulate_wgrad(self) -> bool:
         """Eligibility, not state: opted in, and not on a graphed or ring-slot path.
@@ -2717,6 +2747,12 @@ class GTPShardedParam(torch.nn.Parameter):
             return False
         return getattr(self, "_gtp_graph_wgrad_ring_slot", None) is None
 
+    def record_wgrad_forward(self) -> None:
+        """Count uses outside autograd.Function.forward, where grad mode is still visible."""
+        if self._can_accumulate_wgrad():
+            self._wgrad_accum_window.record_forward(grad_enabled=torch.is_grad_enabled())
+            _GTP_PENDING_WGRAD_ACCUM.add(self)
+
     def record_wgrad_consume(self, buf) -> bool:
         """Record this backward; True if it should ADD into ``buf`` rather than overwrite.
 
@@ -2725,22 +2761,11 @@ class GTPShardedParam(torch.nn.Parameter):
         """
         if not self._can_accumulate_wgrad():
             return False
+        self._wgrad_accum_window.record_backward()
         first = self._wgrad_accum_buf is None
         self._wgrad_accum_buf = buf
-        self._wgrad_accum_consumes += 1
         _GTP_PENDING_WGRAD_ACCUM.add(self)
         return not first
-
-    def _is_last_expected_consume(self) -> bool:
-        """A PREDICTION: this is consume number N, and last iteration had N of them.
-
-        '==', not '>=': _consumes resets only at the fence, so >= would re-fire on every later
-        consume -- one RS each, and DDP's golden grad-ready count breaks.
-
-        A rising count would fire grad-ready twice and drop that iteration's last consume, so
-        tag_gtp_params_with_names leaves the feature off under --step-batch-size-schedule.
-        """
-        return self._wgrad_accum_consumes == self._wgrad_accum_expected
 
     def flush_accumulated_wgrad(self, async_op=False):
         """Reduce-scatter the accumulated wgrad once and fold it into main_grad.
@@ -2758,7 +2783,8 @@ class GTPShardedParam(torch.nn.Parameter):
 
     def grad_buffer(self):
         """Protocol: the wgrad accumulation scratch buffer for this weight."""
-        return self.get_wgrad_tensor()
+        owner = getattr(self, "_gtp_saved_weight_owner", self)
+        return owner.get_wgrad_tensor()
 
     def get_data_tensors(self):
         """Expose self as the lone data tensor for TE's offload-marking interface.
@@ -2925,8 +2951,8 @@ class GTPWeightCache:
     def release(self, ticket: int):
         """Release a reusable buffer to the pool while keeping its ticket valid.
 
-        Captured reduce-scatter tickets keep exclusive ownership. ``slot.buf`` is never cleared,
-        so every CUDA-graph ticket retains a stable address across replays.
+        Captured reduce-scatter tickets retain exclusive, stable addresses. Eager RS outputs
+        relinquish ownership when released, so a later get must check out storage again.
         """
         slot = self._slots[ticket]
         if slot.buf is None:
@@ -2939,6 +2965,9 @@ class GTPWeightCache:
         # which crashes in a boolean context ("Boolean value of Tensor is ambiguous").
         if not any(b is slot.buf for b in self._pool.get(slot.key, [])):
             self._pool[slot.key].append(slot.buf)
+        if slot.reduce_scatter:
+            # Another ticket may now own this result buffer while a collective is pending.
+            slot.buf = None
 
     def clear(self):
         """Drop all buffers; tickets remain valid and lazily re-allocate on next get()."""
@@ -3158,8 +3187,7 @@ def reset_gtp_state():
     # a surviving _buf would make the next iteration's first backward ADD onto a stale sum.
     for param in _GTP_PENDING_WGRAD_ACCUM:
         param._wgrad_accum_buf = None
-        param._wgrad_accum_consumes = 0
-        param._wgrad_accum_expected = 0
+        param._wgrad_accum_window.reset()
     _GTP_PENDING_WGRAD_ACCUM.clear()
     clear_graph_wgrad_rings()
     clear_eager_wgrad_rings()

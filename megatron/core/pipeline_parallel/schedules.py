@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP correctness adaptations from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 019e0775b563e0a351dfa7bbacf00ef4d47c248a (BSD-3-Clause).
 
 import contextlib
 from functools import partial
@@ -851,6 +853,10 @@ def forward_backward_no_pipelining(
         total_num_tokens += num_tokens
 
         if not forward_only:
+            if config.gtp_weight_remat_size > 1:
+                from megatron.core.tensor_parallel.gtp_api import finalize_gtp_forward_counts
+
+                finalize_gtp_forward_counts(model)
             backward_step(input_tensor, output_tensor, output_tensor_grad, config)
             del output_tensor
 

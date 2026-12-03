@@ -1084,14 +1084,14 @@ class TestUnimodalBuildDistributedModels:
         finally:
             self._stop_patches()
 
-    def test_cuda_not_called_when_use_cpu_initialization(self):
+    def test_cuda_called_when_use_cpu_initialization(self):
         self.transformer_config = _make_transformer_config(use_cpu_initialization=True)
         self._standard_patches()
         try:
             unimodal_build_distributed_models(
                 Mock(), self.transformer_config, self.pg, wrap_with_ddp=False
             )
-            self.mock_model.cuda.assert_not_called()
+            self.mock_model.cuda.assert_called_once_with(0)
         finally:
             self._stop_patches()
 

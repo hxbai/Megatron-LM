@@ -1,4 +1,6 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP correctness adaptations from https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: 019e0775b563e0a351dfa7bbacf00ef4d47c248a (BSD-3-Clause).
 
 # Parts of the code here are adapted from PyTorch
 # repo: https://github.com/pytorch/pytorch
@@ -9,6 +11,7 @@ import enum
 import logging
 import weakref
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, Optional, TypeVar, Union
 
 import torch
@@ -718,6 +721,23 @@ def _fork_rng():
         _set_all_rng_states(*current_states)
 
 
+_ACTIVATION_RECOMPUTE_PHASE = ContextVar("mcore_activation_recompute_phase", default=False)
+
+
+def is_activation_recomputing() -> bool:
+    """Whether a native checkpoint is currently rebuilding its forward graph."""
+    return _ACTIVATION_RECOMPUTE_PHASE.get()
+
+
+@contextlib.contextmanager
+def _activation_recompute_context():
+    token = _ACTIVATION_RECOMPUTE_PHASE.set(True)
+    try:
+        yield
+    finally:
+        _ACTIVATION_RECOMPUTE_PHASE.reset(token)
+
+
 # Global flag that's toggled whenever inside a checkpointing context
 IS_CHECKPOINTING = False
 
@@ -821,7 +841,12 @@ class CheckpointFunction(torch.autograd.Function):
                 enabled=ctx.autocast_enabled,
                 cache_enabled=ctx.autocast_cache_enabled,
             )
-            with torch.enable_grad(), autocast_context, suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                autocast_context,
+                suspend_tensor_observations(),
+                _activation_recompute_context(),
+            ):
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -1103,7 +1128,12 @@ class _RecomputeRegion:
         if self._output_buffer is not None:
             self._output_buffer.validate_address()
         with _replay_rng_states(self._rng_states, self._rng_contents):
-            with torch.enable_grad(), self._te_context.second_pass(), suspend_tensor_observations():
+            with (
+                torch.enable_grad(),
+                self._te_context.second_pass(),
+                suspend_tensor_observations(),
+                _activation_recompute_context(),
+            ):
                 outputs = _as_tuple(self._function(*self._layout.rebuild(leaves)))
 
         self._share_rebuilt_storages(outputs)
