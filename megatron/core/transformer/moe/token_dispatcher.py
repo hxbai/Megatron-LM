@@ -1128,15 +1128,33 @@ class _HybridEPManager(_DispatchManager):
 
         padded_num_tokens = num_tokens
         if self.config.moe_hybridep_pad_uneven_dispatch_inputs:
-            # Use the actual tp_ep max so all ranks in the MoE communication
-            # group pass the same token count to HybridEP.
-            max_num_tokens_across_ep = torch.tensor(
-                [num_tokens], device=routing_map.device, dtype=torch.long
-            )
-            torch.distributed.all_reduce(
-                max_num_tokens_across_ep, op=torch.distributed.ReduceOp.MAX, group=self.group
-            )
-            padded_num_tokens = int(max_num_tokens_across_ep.item())
+            if self.config.cuda_graph_impl == "full_iteration":
+                # All ranks use the packing scheduler's fixed ceiling. Reading a CUDA
+                # reduction to size the padding would synchronize during graph capture.
+                token_bound = self.config.max_seqlen_per_dp_cp_rank
+                if token_bound is None:
+                    raise ValueError(
+                        "Full-iteration CUDA graphs with uneven HybridEP inputs require "
+                        "max_seqlen_per_dp_cp_rank to bound dispatch padding."
+                    )
+                tp_size = (
+                    self.config.tensor_model_parallel_size if self.config.sequence_parallel else 1
+                )
+                padded_num_tokens = -(-token_bound // tp_size)
+                if num_tokens > padded_num_tokens:
+                    raise RuntimeError(
+                        f"HybridEP got {num_tokens} tokens on this rank, above the "
+                        f"{padded_num_tokens} bound from max_seqlen_per_dp_cp_rank."
+                    )
+            else:
+                # Eager and per-layer graphs retain the actual communication-group max.
+                max_num_tokens_across_ep = torch.tensor(
+                    [num_tokens], device=routing_map.device, dtype=torch.long
+                )
+                torch.distributed.all_reduce(
+                    max_num_tokens_across_ep, op=torch.distributed.ReduceOp.MAX, group=self.group
+                )
+                padded_num_tokens = int(max_num_tokens_across_ep.item())
             padded_num_tokens += -padded_num_tokens % HYBRIDEP_TOKEN_ALIGNMENT
         self._padded_num_tokens = padded_num_tokens
 

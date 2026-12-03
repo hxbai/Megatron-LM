@@ -724,7 +724,19 @@ def is_hybrid_ep_available():
     return HAVE_HYBRIDEP
 
 
-def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
+@pytest.mark.parametrize(
+    "full_iteration,tp_size,token_bound,local_num_tokens,error",
+    [
+        (False, 1, None, 17, None),
+        (True, 1, 70, 17, None),
+        (True, 2, 139, 69, None),
+        (True, 1, 70, 71, RuntimeError),
+        (True, 1, None, 17, ValueError),
+    ],
+)
+def test_hybridep_pad_uneven_dispatch_inputs_metadata(
+    monkeypatch, full_iteration, tp_size, token_bound, local_num_tokens, error
+):
     manager = _HybridEPManager.__new__(_HybridEPManager)
     manager.group = object()
     manager.num_local_experts = 2
@@ -738,6 +750,11 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
         moe_router_topk=2,
         moe_hybridep_pad_uneven_dispatch_inputs=True,
     )
+    # This test exercises metadata sizing independently of the full-model graph prerequisites.
+    manager.config.cuda_graph_impl = "full_iteration" if full_iteration else "none"
+    manager.config.tensor_model_parallel_size = tp_size
+    manager.config.sequence_parallel = tp_size > 1
+    manager.config.max_seqlen_per_dp_cp_rank = token_bound
     manager.moe_expert_rank_capacity_factor = None
     manager.capacity_factor = None
     manager.drop_and_pad = False
@@ -747,7 +764,6 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
         and manager.config.moe_hybridep_routing_map_mode == "indices"
     )
 
-    local_num_tokens = 17
     max_num_tokens_across_ep = 70
     padded_num_tokens = (
         max_num_tokens_across_ep + -max_num_tokens_across_ep % HYBRIDEP_TOKEN_ALIGNMENT
@@ -756,11 +772,17 @@ def test_hybridep_pad_uneven_dispatch_inputs_metadata(monkeypatch):
     probs = torch.ones((local_num_tokens, manager.num_experts), dtype=torch.float32)
 
     def fake_all_reduce(tensor, op=None, group=None):
+        assert not full_iteration, "Full-iteration padding must not read a CUDA reduction."
         assert op == torch.distributed.ReduceOp.MAX
         assert group is manager.group
         tensor.fill_(max_num_tokens_across_ep)
 
     monkeypatch.setattr(torch.distributed, "all_reduce", fake_all_reduce)
+
+    if error is not None:
+        with pytest.raises(error, match="max_seqlen_per_dp_cp_rank"):
+            manager.setup_metadata(routing_map, probs)
+        return
 
     manager.setup_metadata(routing_map, probs)
 

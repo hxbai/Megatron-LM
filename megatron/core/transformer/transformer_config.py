@@ -1154,7 +1154,9 @@ class TransformerConfig(ModelParallelConfig):
     """Pad uneven HybridEP dispatch inputs to the group maximum before dispatch.
     Enable when local HybridEP input token counts can differ across ranks, for example
     with dynamically packed THD inputs. Leave disabled when dispatcher inputs are
-    already padded to equal token counts.
+    already padded to equal token counts. Full-iteration CUDA graphs instead pad to
+    max_seqlen_per_dp_cp_rank (divided by TP under sequence parallelism), avoiding a
+    device-to-host synchronization while retaining a common bound across ranks.
     """
 
     moe_per_layer_logging: bool = False
