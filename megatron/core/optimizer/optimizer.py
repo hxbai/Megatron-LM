@@ -1157,7 +1157,7 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
         """Pre-processing gradients before the optimizer step, returns whether inf/nan is found."""
         timers = self.config.timers
 
-        # The training loop starts this earlier to overlap H2D with gradient finalization.
+        # The training loop starts this around gradient finalization according to its policy.
         # Keep this idempotent fallback so direct optimizer.step() callers restore the master
         # parameter device before assigning CUDA gradients to it.
         if self._optimizer_state_offloader is not None:

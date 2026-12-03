@@ -3467,8 +3467,15 @@ def _configure_optimizer_state_offload(config, optimizer):
         base_finalizer = finalize_model_grads
 
     def finalize_with_state_prefetch(*args, **kwargs):
-        optimizer.prefetch_optimizer_state_for_gradient_finalization()
-        return base_finalizer(*args, **kwargs)
+        prefetch_after_finalize = getattr(
+            optimizer_config, "optimizer_state_offload_prefetch_after_grad_finalize", False
+        )
+        if not prefetch_after_finalize:
+            optimizer.prefetch_optimizer_state_for_gradient_finalization()
+        result = base_finalizer(*args, **kwargs)
+        if prefetch_after_finalize:
+            optimizer.prefetch_optimizer_state_for_gradient_finalization()
+        return result
 
     finalize_with_state_prefetch._state_offload_optimizer = optimizer
     finalize_with_state_prefetch._state_offload_base_finalizer = base_finalizer

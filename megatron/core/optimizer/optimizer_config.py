@@ -551,6 +551,13 @@ class OptimizerConfig:
     optimizer_state_offload_fraction: float = 1.0
     """Fraction of optimizer parameter bundles whose state and master weights are offloaded."""
 
+    optimizer_state_offload_prefetch_after_grad_finalize: bool = False
+    """Delay master/state prefetch until gradient finalization finishes.
+
+    Avoids reserving the full master-weight window before finalization collectives allocate
+    their buffers, at the cost of less H2D overlap. Only affects chunked state offload.
+    """
+
     offload_optimizer_states: bool = False
     """Deprecated alias for :attr:`chunked_optimizer_state_offload`."""
 

@@ -2868,6 +2868,13 @@ def _add_training_args(parser):
         'mutually exclusive. Zero disables optimizer state offload even when its flag is set.',
     )
     group.add_argument(
+        '--optimizer-state-offload-prefetch-after-grad-finalize',
+        action='store_true',
+        help='Delay chunked optimizer master/state prefetch until gradient finalization '
+        'finishes. Leaves memory available for finalization collectives before reserving '
+        'the full master-weight window, at the cost of less H2D overlap.',
+    )
+    group.add_argument(
         '--offload-optimizer-states',
         action='store_true',
         dest='offload_optimizer_states',

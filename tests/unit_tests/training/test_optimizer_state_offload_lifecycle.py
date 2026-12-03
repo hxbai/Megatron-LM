@@ -12,48 +12,28 @@ from megatron.training import training
 
 
 @pytest.mark.parametrize(
-    "enabled,fraction,compact,mxfp8,expected",
+    "prefetch_after_finalize,finalizer_events",
+    [(False, ["prefetch", "finalize"]), (True, ["finalize", "prefetch"])],
+)
+@pytest.mark.parametrize(
+    "enabled,fraction,compact,mxfp8,expected_prefix",
     [
-        (False, 1.0, False, False, ["zero-model", "zero-opt", "forward", "finalize"]),
-        (True, 0.0, False, False, ["zero-model", "zero-opt", "forward", "finalize"]),
-        (
-            True,
-            1.0,
-            False,
-            False,
-            ["offload-master", "zero-model", "zero-opt", "forward", "prefetch", "finalize"],
-        ),
+        (False, 1.0, False, False, ["zero-model", "zero-opt", "forward"]),
+        (True, 0.0, False, False, ["zero-model", "zero-opt", "forward"]),
+        (True, 1.0, False, False, ["offload-master", "zero-model", "zero-opt", "forward"]),
         (
             True,
             1.0,
             True,
             False,
-            [
-                "zero-model",
-                "zero-opt",
-                "ensure-master",
-                "sync",
-                "offload-master",
-                "forward",
-                "prefetch",
-                "finalize",
-            ],
+            ["zero-model", "zero-opt", "ensure-master", "sync", "offload-master", "forward"],
         ),
         (
             True,
             1.0,
             False,
             True,
-            [
-                "offload-state",
-                "zero-model",
-                "zero-opt",
-                "stage",
-                "offload-master",
-                "forward",
-                "prefetch",
-                "finalize",
-            ],
+            ["offload-state", "zero-model", "zero-opt", "stage", "offload-master", "forward"],
         ),
         (
             True,
@@ -69,20 +49,27 @@ from megatron.training import training
                 "stage",
                 "offload-master",
                 "forward",
-                "prefetch",
-                "finalize",
             ],
         ),
     ],
 )
 def test_train_step_orders_state_transfers(
-    monkeypatch, enabled, fraction, compact, mxfp8, expected
+    monkeypatch,
+    enabled,
+    fraction,
+    compact,
+    mxfp8,
+    expected_prefix,
+    prefetch_after_finalize,
+    finalizer_events,
 ):
     events = []
     config = SimpleNamespace(finalize_model_grads_func=lambda: events.append("finalize"))
     optimizer = SimpleNamespace(
         config=SimpleNamespace(
-            chunked_optimizer_state_offload=enabled, optimizer_state_offload_fraction=fraction
+            chunked_optimizer_state_offload=enabled,
+            optimizer_state_offload_fraction=fraction,
+            optimizer_state_offload_prefetch_after_grad_finalize=prefetch_after_finalize,
         ),
         zero_grad=lambda: events.append("zero-opt"),
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: compact,
@@ -160,17 +147,30 @@ def test_train_step_orders_state_transfers(
         training.train_step(
             None, iter([]), model, optimizer, None, config, forward_backward, iteration=0
         )
-    assert events == expected
+    expected_finalizer_events = finalizer_events if enabled and fraction > 0 else ["finalize"]
+    assert events == expected_prefix + expected_finalizer_events
 
 
-def test_state_prefetch_preserves_custom_finalizer_and_replaces_optimizer():
-    finalizer = Mock(spec=lambda *args, **kwargs: None, return_value="result")
+@pytest.mark.parametrize("prefetch_after_finalize", [False, True])
+def test_state_prefetch_preserves_custom_finalizer_and_replaces_optimizer(prefetch_after_finalize):
+    events = []
+
+    def finalize(*args, **kwargs):
+        events.append("finalize")
+        return "result"
+
+    finalizer = Mock(spec=finalize, side_effect=finalize)
     config = SimpleNamespace(finalize_model_grads_func=finalizer)
 
     def make_optimizer():
         return SimpleNamespace(
-            config=SimpleNamespace(chunked_optimizer_state_offload=True),
-            prefetch_optimizer_state_for_gradient_finalization=Mock(),
+            config=SimpleNamespace(
+                chunked_optimizer_state_offload=True,
+                optimizer_state_offload_prefetch_after_grad_finalize=prefetch_after_finalize,
+            ),
+            prefetch_optimizer_state_for_gradient_finalization=Mock(
+                side_effect=lambda: events.append("prefetch")
+            ),
         )
 
     first, second = make_optimizer(), make_optimizer()
@@ -181,6 +181,9 @@ def test_state_prefetch_preserves_custom_finalizer_and_replaces_optimizer():
     assert config.finalize_model_grads_func(1, force_all_reduce=True) == "result"
     first.prefetch_optimizer_state_for_gradient_finalization.assert_called_once_with()
     finalizer.assert_called_once_with(1, force_all_reduce=True)
+    assert events == (
+        ["finalize", "prefetch"] if prefetch_after_finalize else ["prefetch", "finalize"]
+    )
 
     assert training._configure_optimizer_state_offload(config, second)
     config.finalize_model_grads_func(2)
@@ -192,3 +195,25 @@ def test_state_prefetch_preserves_custom_finalizer_and_replaces_optimizer():
     second.config.chunked_optimizer_state_offload = False
     assert not training._configure_optimizer_state_offload(config, second)
     assert config.finalize_model_grads_func is finalizer
+
+
+def test_deferred_state_prefetch_does_not_restore_masters_if_finalization_fails():
+    failure = RuntimeError("gradient synchronization failed")
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_prefetch_after_grad_finalize=True,
+        ),
+        prefetch_optimizer_state_for_gradient_finalization=Mock(),
+    )
+
+    def finalize():
+        optimizer.prefetch_optimizer_state_for_gradient_finalization.assert_not_called()
+        raise failure
+
+    config = SimpleNamespace(finalize_model_grads_func=finalize)
+    assert training._configure_optimizer_state_offload(config, optimizer)
+    with pytest.raises(RuntimeError) as caught:
+        config.finalize_model_grads_func()
+    assert caught.value is failure
+    optimizer.prefetch_optimizer_state_for_gradient_finalization.assert_not_called()
