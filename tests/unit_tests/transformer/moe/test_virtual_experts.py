@@ -62,6 +62,7 @@ from megatron.core.transformer.moe.virtual_expert_load_balancer import VirtualEx
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
 from tests.unit_tests.determinism.utils import RacingStreams
+from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.internal
@@ -946,6 +947,154 @@ def _virtual_expert_hybridep_config(**overrides):
     )
     kwargs.update(overrides)
     return TransformerConfig(**kwargs)
+
+
+@requires_hybridep
+@pytest.mark.parametrize(
+    "precision", ["bf16", pytest.param("mxfp8", marks=pytest.mark.launch_on_gb200)]
+)
+def test_legacy_hybridep_fc1_offload_parity(monkeypatch, precision):
+    """FC1 offload preserves the legacy HybridEP path with uneven inputs and MoE recompute."""
+    from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
+    from megatron.core.transformer.spec_utils import get_submodules
+
+    if precision == "mxfp8" and torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 requires Blackwell")
+    monkeypatch.setenv("NVTE_GROUPED_LINEAR_SINGLE_PARAM", "0")
+    monkeypatch.setattr(
+        fused_a2a.HybridEPBuffer,
+        "__init__",
+        partialmethod(fused_a2a.HybridEPBuffer.__init__, load_cached_kernels=True),
+    )
+    Utils.initialize_model_parallel(expert_model_parallel_size=4)
+    pg = ProcessGroupCollection.use_mpu_process_groups()
+    spec = get_submodules(
+        get_gpt_layer_with_transformer_engine_spec(
+            num_experts=8, moe_grouped_gemm=True
+        ).submodules.mlp
+    )
+    transfers = record_offload_transfers(monkeypatch)
+
+    def run(enabled):
+        initialize_rng_tracker(use_te_rng_tracker=True, force_reset=True)
+        model_parallel_cuda_manual_seed(1234)
+        torch.manual_seed(1234)
+        kwargs = dict(
+            num_layers=2,
+            hidden_size=128,
+            num_attention_heads=4,
+            ffn_hidden_size=256,
+            moe_ffn_hidden_size=256,
+            num_moe_experts=8,
+            expert_model_parallel_size=4,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            add_bias_linear=False,
+            activation_func=F.silu,
+            gated_linear_unit=True,
+            gradient_accumulation_fusion=True,
+            moe_grouped_gemm=True,
+            use_transformer_engine_op_fuser=False,
+            moe_use_grouped_tensor=False,
+            moe_token_dispatcher_type="flex",
+            moe_flex_dispatcher_backend="hybridep",
+            moe_hybridep_pad_uneven_dispatch_inputs=True,
+            moe_permute_fusion=True,
+            moe_router_topk=2,
+            moe_router_dtype="fp32",
+            moe_router_load_balancing_type="none",
+            moe_aux_loss_coeff=0,
+            recompute_granularity="selective",
+            recompute_modules=["moe_act"],
+            fine_grained_activation_offloading=enabled,
+            offload_modules=["expert_fc1"] if enabled else [],
+            min_offloaded_tensor_size=0,
+            activation_offload_fraction=1.0,
+            fine_grained_offloading_max_inflight_offloads=1,
+        )
+        if precision == "mxfp8":
+            kwargs.update(
+                fp8="e4m3",
+                fp8_recipe="mxfp8",
+                fp8_param=True,
+                moe_router_padding_for_quantization=True,
+            )
+        config = TransformerConfig(**kwargs)
+        layers = None
+        values = {}
+        copied_bytes = []
+        try:
+            with get_fp8_context(config, is_init=True):
+                layers = torch.nn.ModuleList(
+                    [MoELayer(config, spec, pg_collection=pg).cuda() for _ in range(2)]
+                )
+            for parameter in layers.parameters():
+                parameter.main_grad = torch.zeros_like(parameter, dtype=torch.float32)
+                parameter.grad_added_to_main_grad = False
+            for step in range(3):
+                previous_transfers = transfers.copy()
+                for parameter in layers.parameters():
+                    parameter.grad = None
+                    parameter.main_grad.zero_()
+                    parameter.grad_added_to_main_grad = False
+                generator = torch.Generator(device="cuda").manual_seed(
+                    8765 + 10 * step + pg.ep.rank()
+                )
+                x = torch.randn(
+                    32 + 4 * pg.ep.rank() + step,
+                    1,
+                    128,
+                    device="cuda",
+                    dtype=torch.bfloat16,
+                    generator=generator,
+                ).requires_grad_()
+                if enabled:
+                    offload.init_chunk_handler(
+                        pp_rank=0,
+                        vp_size=None,
+                        vp_stage=None,
+                        min_offloaded_tensor_size=0,
+                        delta_offload_bytes_across_pp_ranks=0,
+                        activation_offload_fraction=1.0,
+                        max_inflight_offloads=1,
+                    )
+                output = x
+                with get_fp8_context(config):
+                    for layer in layers:
+                        output, bias = layer(output)
+                        assert bias is None
+                output.float().square().mean().backward()
+                torch.cuda.synchronize()
+                values[f"{step}: output"] = output.detach().cpu().clone()
+                values[f"{step}: input gradient"] = x.grad.cpu().clone()
+                for name, parameter in layers.named_parameters():
+                    values[f"{step}: main gradient {name}"] = parameter.main_grad.cpu().clone()
+                    if parameter.grad is not None:
+                        values[f"{step}: gradient {name}"] = parameter.grad.cpu().clone()
+                if enabled:
+                    offload.reset(process_group=pg.tp_dp_cp)
+                    copied_bytes.append(transfers - previous_transfers)
+            if enabled:
+                assert len(copied_bytes) == 3 and all(
+                    copies["d2h_bytes"] > 0 and copies["h2d_bytes"] > 0 for copies in copied_bytes
+                )
+            return values
+        finally:
+            torch.cuda.synchronize()
+            del layers
+            offload.reset_instance()
+            FP8GlobalStateManager.reset()
+            destroy_moe_metrics_tracker()
+            gc.collect()
+            fused_a2a.reset_hybrid_ep_buffer()
+
+    try:
+        reference, actual = run(False), run(True)
+        assert actual.keys() == reference.keys()
+        for name, expected in reference.items():
+            _assert_bitwise_parity(actual[name], expected, f"{precision} FC1 offload {name}")
+    finally:
+        Utils.destroy_model_parallel()
 
 
 @requires_hybridep

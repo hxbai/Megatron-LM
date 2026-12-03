@@ -4268,10 +4268,13 @@ class TransformerConfig(ModelParallelConfig):
                     "mhc_recompute_attn_cuda_graph_split requires selective recompute with "
                     "'mhc' in recompute_modules."
                 )
-            if set(self.recompute_modules) - {"mhc", "mla_up_proj"}:
+            # MoE activations stay outside the attention graphs, so their
+            # output-discarding checkpoints can run eagerly alongside mHC.
+            if set(self.recompute_modules) - {"mhc", "mla_up_proj", "moe_act"}:
                 raise ValueError(
-                    "mhc_recompute_attn_cuda_graph_split supports recompute_modules "
-                    f"['mhc'] or ['mhc', 'mla_up_proj']; got {self.recompute_modules}."
+                    "mhc_recompute_attn_cuda_graph_split supports recompute_modules containing "
+                    "'mhc' with optional 'mla_up_proj' and 'moe_act'; "
+                    f"got {self.recompute_modules}."
                 )
         if self.enable_mhc_connections and self.cuda_graph_impl in (
             "transformer_engine",
@@ -4296,12 +4299,28 @@ class TransformerConfig(ModelParallelConfig):
                     "set mhc_recompute_attn_cuda_graph_split=True to capture only the input "
                     "layernorm and self-attention of each mHC attention sublayer."
                 )
+            # Only the attention sublayers are graphed in this split. Legacy
+            # unfused expert FC1 offload runs eagerly between those graphs.
+            # TE's GroupedTensor offload fallback cannot consume capacity-padded
+            # HybridEP inputs, and captured/norm offload remains unsupported.
+            eager_fc1_offload = (
+                self.cuda_graph_impl == "transformer_engine"
+                and self.mhc_recompute_attn_cuda_graph_split
+                and set(self.offload_modules or []) == {"expert_fc1"}
+                and self.num_moe_experts is not None
+                and not self.moe_use_grouped_tensor
+                and not self.use_transformer_engine_op_fuser
+            )
             if self.cpu_offloading or (
                 self.fine_grained_activation_offloading
                 and self.cuda_graph_impl == "transformer_engine"
+                and not eager_fc1_offload
             ):
                 raise NotImplementedError(
-                    "mHC CUDA graphs do not yet support activation offloading."
+                    "mHC CUDA graphs do not yet support activation offloading in this "
+                    "configuration. Only eager expert_fc1 is supported with "
+                    "mhc_recompute_attn_cuda_graph_split=True, "
+                    "moe_use_grouped_tensor=False and use_transformer_engine_op_fuser=False."
                 )
             if self.overlap_moe_expert_parallel_comm:
                 raise NotImplementedError("mHC CUDA graphs do not yet support EP A2A overlap.")

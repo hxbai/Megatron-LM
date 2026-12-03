@@ -28,6 +28,9 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
+    FineGrainedActivationOffloadingInterface as off_interface,
+)
 from megatron.core.pipeline_parallel.schedules import get_pp_rank_microbatches, get_schedule_table
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import random as tensor_parallel_random
@@ -51,6 +54,7 @@ from megatron.core.transformer.hyper_connection_transformer_layer import (
 from megatron.core.transformer.module import convert_module_to_dtype_except_fp32_marked
 from megatron.core.transformer.transformer_layer import TransformerLayer
 from megatron.core.utils import is_te_min_version
+from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -128,7 +132,7 @@ def _expected_mhc_backend_calls(fused):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_mhc_compile_cache(monkeypatch):
+def _fresh_mhc_compile_cache():
     """Compile the native mHC kernels afresh for every test in this file.
 
     mHC's native aggregate and post-BDA helpers use torch.compile and recompile per input
@@ -138,10 +142,14 @@ def _fresh_mhc_compile_cache(monkeypatch):
     test_pp_mhc_compatibility.py, start each test from an empty cache, and allow it enough
     recompiles to stay compiled.
     """
-    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 64)
-    torch.compiler.reset()
-    yield
-    torch.compiler.reset()
+    # Dynamo stores settings outside the module __dict__. Use its own patcher
+    # so pytest's attribute restoration cannot hide the setting after a test.
+    with torch._dynamo.config.patch(recompile_limit=64):
+        torch.compiler.reset()
+        try:
+            yield
+        finally:
+            torch.compiler.reset()
 
 
 _ATTENTION_GRAPH_SPLIT = dict(
@@ -215,7 +223,7 @@ def _record_aggregate_buffers(monkeypatch):
 def _config(kind, scopes, fused=False, tp=1, cp=1, ep=1, **overrides):
     moe = "moe" in kind
     return TransformerConfig(
-        num_layers=2,
+        num_layers=overrides.pop("num_layers", 2),
         hidden_size=128,
         num_attention_heads=4,
         ffn_hidden_size=256,
@@ -269,7 +277,7 @@ def _model(kind, config, pg):
         spec.submodules.mlp_hyper_connection = HyperConnectionModule
         model = GPTModel(transformer_layer_spec=spec, position_embedding_type="rope", **kwargs)
     else:
-        pattern = "*E" if "moe" in kind else "*-"
+        pattern = ("*E" if "moe" in kind else "*-") * (config.num_layers // 2)
         if "gdn" in kind:
             pattern = "G-"
         if "mamba" in kind:
@@ -301,6 +309,7 @@ class TestMHCTEGraphs:
     def teardown_method(self):
         if self.helper is not None and self.helper.graphs_created():
             self.helper.delete_cuda_graphs()
+        off_interface.reset_instance()
         destroy_num_microbatches_calculator()
         Utils.destroy_model_parallel()
 
@@ -363,6 +372,32 @@ class TestMHCTEGraphs:
     @pytest.mark.parametrize("fused", [False, True])
     def test_attention_graph_split_with_mhc_recompute(self, kind, fused, monkeypatch):
         self._run(kind, [CudaGraphModule.attn], fused, monkeypatch, **_ATTENTION_GRAPH_SPLIT)
+
+    @pytest.mark.parametrize("kind", ["gpt_moe", "hybrid_moe", "hybrid_moe_mtp"])
+    def test_attention_graph_split_with_mhc_and_moe_act_recompute(self, kind, monkeypatch):
+        overrides = dict(_ATTENTION_GRAPH_SPLIT, recompute_modules=["mhc", "moe_act"])
+        self._run(kind, [CudaGraphModule.attn], False, monkeypatch, **overrides)
+
+    @pytest.mark.parametrize("kind", ["gpt_moe", "hybrid_moe", "hybrid_moe_mtp"])
+    def test_attention_graph_split_with_eager_fc1_offload(self, kind, monkeypatch):
+        # Offload keeps the final group resident after warmup. A Hybrid *E
+        # stack needs two MoE layers to exercise steady-state copies.
+        self._run(
+            kind,
+            [CudaGraphModule.attn],
+            False,
+            monkeypatch,
+            **dict(
+                _ATTENTION_GRAPH_SPLIT,
+                num_layers=4 if kind == "hybrid_moe" else 2,
+                recompute_modules=["mhc", "moe_act"],
+                fine_grained_activation_offloading=True,
+                offload_modules=["expert_fc1"],
+                min_offloaded_tensor_size=0,
+                activation_offload_fraction=1.0,
+                fine_grained_offloading_max_inflight_offloads=1,
+            ),
+        )
 
     @pytest.mark.parametrize("kind", ["gpt_moe", "hybrid_moe_mtp"])
     def test_attention_graph_split_boundary(self, kind):
@@ -450,6 +485,8 @@ class TestMHCTEGraphs:
             for name, value in overrides.items()
             if name != "mhc_recompute_attn_cuda_graph_split"
         }
+        if overrides.get("fine_grained_activation_offloading"):
+            reference_overrides.update(fine_grained_activation_offloading=False, offload_modules=[])
         expected_backend_calls = _expected_mhc_backend_calls(fused)
         backend_calls = _record_mhc_backend_calls(monkeypatch)
         rebuilds = _count_recompute_rebuilds(monkeypatch)
@@ -478,9 +515,16 @@ class TestMHCTEGraphs:
             torch.randn(local_seq // tp, 2, 128, device="cuda", dtype=torch.bfloat16)
             for _ in range(4)
         ]
+        transfers = (
+            record_offload_transfers(monkeypatch)
+            if config.fine_grained_activation_offloading
+            else Counter()
+        )
+        offloaded_bytes = []
 
         def step(model, value):
             model.zero_grad(set_to_none=True)
+            previous_transfers = transfers.copy()
 
             def own_gradient(parameter):
                 # TE reuses gradient buffers between captured backward graphs.
@@ -507,7 +551,11 @@ class TestMHCTEGraphs:
                 name: None if p.grad is None else p.grad.detach().clone()
                 for name, p in model.named_parameters()
             }
-            return output.detach().clone(), hidden.grad.detach().clone(), grads
+            result = output.detach().clone(), hidden.grad.detach().clone(), grads
+            if model.config.fine_grained_activation_offloading:
+                off_interface.reset(process_group=pg.tp_dp_cp)
+                offloaded_bytes.append(transfers - previous_transfers)
+            return result
 
         # Warm up off the default stream, as TE does for its own warmup. Retained
         # AccumulateGrad nodes must not pull the default stream into capture.
@@ -643,6 +691,10 @@ class TestMHCTEGraphs:
             assert all(count == index + 1 for count in hooks.values())
         if not fused:
             assert not any(backend_calls.values()), backend_calls
+        if config.fine_grained_activation_offloading:
+            assert offloaded_bytes and all(
+                copies["d2h_bytes"] > 0 and copies["h2d_bytes"] > 0 for copies in offloaded_bytes
+            )
 
 
 @pytest.mark.launch_on_gb200
@@ -685,10 +737,55 @@ def _split_config(**overrides):
 
 
 @pytest.mark.launch_on_gb200
-def test_mhc_attention_graph_split_config_admits_selective_mhc_recompute():
-    config = _split_config()
+@pytest.mark.parametrize(
+    "modules",
+    [["mhc"], ["mhc", "mla_up_proj"], ["mhc", "moe_act"], ["mla_up_proj", "mhc", "moe_act"]],
+)
+def test_mhc_attention_graph_split_config_admits_selective_mhc_recompute(modules):
+    config = _split_config(
+        recompute_modules=modules,
+        num_moe_experts=4,
+        moe_grouped_gemm=True,
+        multi_latent_attention="mla_up_proj" in modules,
+    )
     assert config.cuda_graph_modules == [CudaGraphModule.attn]
-    assert config.recompute_modules == ["mhc"]
+    assert config.recompute_modules == modules
+
+
+@pytest.mark.launch_on_gb200
+def test_mhc_attention_graph_split_admits_eager_fc1_offload():
+    config = _split_config(
+        num_moe_experts=4,
+        moe_grouped_gemm=True,
+        recompute_modules=["mhc", "moe_act"],
+        fine_grained_activation_offloading=True,
+        offload_modules=["expert_fc1"],
+    )
+    assert config.offload_modules == ["expert_fc1"]
+    assert config.cuda_graph_modules == [CudaGraphModule.attn]
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"offload_modules": ["core_attn"]},
+        {"offload_modules": ["moe_act"]},
+        {"offload_modules": ["expert_fc1", "moe_act"]},
+        {"moe_use_grouped_tensor": True},
+        {"use_transformer_engine_op_fuser": True},
+    ],
+)
+def test_mhc_attention_graph_split_rejects_unsupported_offload(overrides):
+    kwargs = dict(
+        num_moe_experts=4,
+        moe_grouped_gemm=True,
+        fine_grained_activation_offloading=True,
+        offload_modules=["expert_fc1"],
+    )
+    kwargs.update(overrides)
+    with pytest.raises(NotImplementedError, match="offloading"):
+        _split_config(**kwargs)
 
 
 @pytest.mark.launch_on_gb200
