@@ -1,4 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Failed-trial cleanup adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# revision 180b2db639b76f5c51bf4bbdc0ccf1dd4662b73b (BSD-3-Clause; see LICENSE).
 
 """Carrying out an :class:`AutotunePolicy` against Triton's autotuner.
 
@@ -11,8 +13,10 @@ the intervention at all.
 from __future__ import annotations
 
 import atexit
+import gc
 import json
 import logging
+import math
 import os
 from collections.abc import Mapping
 from functools import wraps
@@ -261,12 +265,47 @@ def _autotuner_class():
     return Autotuner
 
 
+def _install_failed_trial_cleanup(autotuner_class) -> None:
+    """Release exception cycles retaining kernel inputs after a failed benchmark.
+
+    Triton reports rejected candidates as infinite timings. Their exceptions can
+    retain the benchmark frame and its tensors until cyclic GC runs, which may
+    be much later when training uses manual GC. Successful trials need no work.
+    """
+    benchmark = getattr(autotuner_class, "_bench", None)
+    if benchmark is None or getattr(benchmark, "_mcore_collects_after_failure", False):
+        return
+
+    @wraps(benchmark)
+    def benchmark_with_cleanup(self, *args, **kwargs):
+        timings = benchmark(self, *args, **kwargs)
+        samples = timings if isinstance(timings, (list, tuple)) else (timings,)
+        try:
+            failed = bool(samples) and all(math.isinf(float(sample)) for sample in samples)
+        except (TypeError, ValueError):
+            failed = False
+        if failed:
+            gc.collect(1)
+        return timings
+
+    benchmark_with_cleanup._mcore_collects_after_failure = True
+    autotuner_class._bench = benchmark_with_cleanup
+
+
 def _install(policy: AutotunePolicy) -> None:
     global _installed, _policy
 
     # Look the autotuner up before changing any state, so that a policy which
     # cannot be carried out leaves the previous one in place.
-    autotuner_class = _autotuner_class() if policy.intercepts and not _installed else None
+    try:
+        bench_owner = _autotuner_class()
+    except ImportError:
+        if policy.intercepts and not _installed:
+            raise
+        bench_owner = None
+    if bench_owner is not None:
+        _install_failed_trial_cleanup(bench_owner)
+    autotuner_class = bench_owner if policy.intercepts and not _installed else None
 
     if policy != _policy:
         if policy.mode == "record":

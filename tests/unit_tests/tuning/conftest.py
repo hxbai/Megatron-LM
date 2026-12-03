@@ -1,4 +1,6 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+# Failed-trial adapter isolation adapted from https://github.com/yuzhongw-nvidia/Megatron-LM
+# revision 180b2db639b76f5c51bf4bbdc0ccf1dd4662b73b (BSD-3-Clause; see LICENSE).
 
 """Shared isolation for tests of the process-wide Triton autotune adapter."""
 
@@ -19,6 +21,7 @@ def isolated_policy(monkeypatch):
         Autotuner = None
     if Autotuner is not None:
         monkeypatch.setattr(Autotuner, "run", inspect.unwrap(Autotuner.run))
+        monkeypatch.setattr(Autotuner, "_bench", inspect.unwrap(Autotuner._bench))
     for name, value in {
         "_installed": False,
         "_policy": None,
