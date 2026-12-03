@@ -204,6 +204,7 @@ from .utils import (
     append_to_progress_log,
     calc_params_l2_norm,
     check_adlr_autoresume_termination,
+    dump_memory_snapshot,
     is_last_rank,
     logical_and_across_model_parallel_group,
     print_rank_0,
@@ -5352,6 +5353,7 @@ def train(
                 ):
                     disable_forward_pre_hook(model, param_sync=False)
                 cuda_graph_helper.create_cudagraphs()
+                dump_memory_snapshot(cfg.profiling, phase="after_capture")
                 if cfg.model.transformer.cuda_graph_warmup_steps > 0 and should_disable_forward_pre_hook(
                     args, optimizer
                 ):

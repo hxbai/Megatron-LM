@@ -443,6 +443,26 @@ def test_memory_history_uses_config(monkeypatch, enabled, ranks, rank, expected)
         dump.assert_called_once_with(f"memory_oom_rank_{rank}.pickle")
 
 
+def test_graph_capture_snapshot_precedes_first_replay(monkeypatch, run_config, inline_profiler):
+    run_config.model.transformer.cuda_graph_impl = "transformer_engine"
+    run_config.model.transformer.cuda_graph_warmup_steps = 0
+    events = []
+    helper = Mock()
+    helper.capture_finished.return_value = False
+    helper.create_cudagraphs.side_effect = lambda: events.append("capture")
+    monkeypatch.setattr(training, "TECudaGraphHelper", Mock(return_value=helper))
+    config = ProfilingConfig(record_memory_history=True)
+
+    def save(profiling, *, phase):
+        assert profiling is config
+        assert phase == "after_capture"
+        events.append("snapshot")
+
+    monkeypatch.setattr(training, "dump_memory_snapshot", save)
+    inline_profiler(config)
+    assert events == ["capture", "snapshot"]
+
+
 @pytest.mark.parametrize(
     "enabled,ranks,rank,backend,expected",
     [

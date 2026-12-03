@@ -1,7 +1,8 @@
 # Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+import os
 from dataclasses import dataclass, field
 from typing import Literal
-import os
+
 
 @dataclass(kw_only=True)
 class RNGConfig:
@@ -77,7 +78,13 @@ class ProfilingConfig:
     """Global ranks to profile."""
 
     record_memory_history: bool = False
-    """Record memory history in last rank."""
+    """Record allocator history on the selected profiling ranks."""
+
+    memory_history_all_ranks: bool = False
+    """Record history and OOM snapshots on every rank, preserving the routine dump sample."""
+
+    memory_history_max_entries: int = 100_000
+    """Maximum allocation/free events retained per rank while recording memory history."""
 
     memory_snapshot_path: str = "snapshot.pickle"
     """Specifies where to dump the memory history pickle."""
@@ -94,6 +101,8 @@ class ProfilingConfig:
 
     def validate(self) -> None:
         """Validate profiler settings before training runtime initialization."""
+        if self.memory_history_max_entries <= 0:
+            raise ValueError("memory_history_max_entries must be positive")
         # Match torch.profiler.schedule's active-window requirement. Inactive
         # options and CUDA-profiler windows retain their existing CLI behavior.
         if self.use_nsys_profiler and self.use_pytorch_profiler:
