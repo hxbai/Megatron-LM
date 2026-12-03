@@ -1,4 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# GTP packing policy independently implemented from:
+# Source: https://github.com/yuzhongw-nvidia/Megatron-LM
+# Revision: d68afdc445f0d313ba815ab6aed4c822e8da3fe6; license: BSD-3-Clause.
 
 import warnings
 from dataclasses import dataclass, field
@@ -745,8 +748,23 @@ class ModelParallelConfig:
                     "compatible with overlap_p2p_comm but not batch_p2p_comm."
                 )
 
-        if self.gtp_remat_num_sequence_shards > 1 and self.sequence_packing_scheduler is not None:
-            raise ValueError("GTP sequence sharding does not support sequence_packing_scheduler")
+        sequence_shards = self.gtp_remat_num_sequence_shards
+        if sequence_shards > 1 and self.sequence_packing_scheduler is not None:
+            if self.sequence_packing_scheduler != "dp_balanced" or self.dynamic_context_parallel:
+                raise ValueError("GTP sequence sharding requires static dp_balanced packing")
+            if self.context_parallel_size % sequence_shards:
+                raise ValueError(
+                    "Runtime context_parallel_size must be divisible by GTP sequence shards"
+                )
+            configured_cp = self.context_parallel_size // sequence_shards
+            # dp_balanced assigns one pack to consecutive CP-sized blocks of the data
+            # domain. GTP's sequence, batch, CP rank ordering preserves those blocks
+            # only when the outer CP axis or the remaining GTP batch axis is absent.
+            if configured_cp != 1 and sequence_shards != self.gtp_weight_remat_size:
+                raise ValueError(
+                    "GTP sequence sharding with dp_balanced requires contiguous CP peers: "
+                    "use configured CP=1 or partition sequences across all GTP weight shards"
+                )
 
         if self.sequence_packing_scheduler is not None:
             supported_schedulers = ['dp_balanced', 'default_dynamic_cp']
