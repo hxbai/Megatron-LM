@@ -108,10 +108,12 @@ def test_glu_interleave_rejects_fp32_model_parameters(kind):
 
 
 @pytest.mark.parametrize("params_dtype", [torch.bfloat16, torch.float16])
-def test_glu_interleave_accepts_low_precision_model_parameters(params_dtype):
+@pytest.mark.parametrize("expert_gtp_size", [1, 4])
+def test_glu_interleave_accepts_low_precision_model_parameters(params_dtype, expert_gtp_size):
     config = _make_glu_interleave_config(
         params_dtype=params_dtype,
         moe_mlp_glu_interleave_size=32,
+        expert_gtp_weight_remat_size=expert_gtp_size,
         use_grouped_gemm_for_shared_expert=True,
         moe_shared_expert_intermediate_size=256,
         moe_shared_expert_glu_interleave_size=32,
