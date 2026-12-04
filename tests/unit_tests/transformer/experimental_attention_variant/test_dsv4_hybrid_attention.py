@@ -1285,3 +1285,101 @@ def test_output_rope_is_delegated_to_fused_core_once(monkeypatch, packed):
         3 if packed else 4, dtype=hidden.dtype, packed_seq=packed, mscale=1.0
     )
     outer_rope.assert_not_called()
+
+
+@pytest.mark.parametrize("training_mode", [True, False])
+def test_dsv4_hybrid_attention_attn_proj_offload_wraps_o_group_proj(monkeypatch, training_mode):
+    """attn_proj offload must cover both linear_o_group_proj and linear_proj and release both inputs."""
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from megatron.core.transformer.experimental_attention_variant import (
+        deepseek_v4_hybrid_attention as hybrid,
+    )
+
+    hidden = torch.randn(4, 1, 4, requires_grad=True)
+    cos = torch.ones(4, 1, 1, 2)
+    sin = torch.zeros(4, 1, 1, 2)
+    cache = Mock(return_value=(cos, sin))
+    events = []
+    recorded_interfaces = []
+
+    class _FakeOffloadManager:
+        def __init__(self, enabled, tensor, name):
+            self.enabled = enabled
+            self.tensor = tensor
+            self.name = name
+            self.forced_released = None
+            recorded_interfaces.append(self)
+
+        def __enter__(self):
+            events.append((self.name, "enter", self.enabled))
+            return self.tensor
+
+        def __exit__(self, *args):
+            events.append((self.name, "exit", self.enabled))
+
+        def group_offload(self, tensor, forced_released_tensors=None, delay_offload=False):
+            self.forced_released = list(forced_released_tensors or [])
+            events.append((self.name, "group_offload", len(self.forced_released)))
+            return tensor
+
+    def core(query, *_args, out_rope, **_kwargs):
+        return query.reshape(4, 1, 4) * 2
+
+    core.use_fused_kernels = True
+    monkeypatch.setattr(hybrid, "apply_module", lambda module: module)
+    monkeypatch.setattr(hybrid, "off_interface", _FakeOffloadManager)
+
+    def o_group_proj(x):
+        events.append(("o_group_proj", tuple(x.shape)))
+        return x * 3
+
+    def linear_proj(x):
+        events.append(("linear_proj", tuple(x.shape)))
+        return x * 5, None
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(
+            apply_rope_fusion=True,
+            v_head_dim=4,
+            qk_pos_emb_head_dim=2,
+            output_projection_lora_rank=4,
+            dsa_kernel_backend="cudnn",
+            deterministic_mode=False,
+            attention_cp_layout="contiguous",
+        ),
+        pg_collection=SimpleNamespace(cp=SimpleNamespace(size=lambda: 1, rank=lambda: 0)),
+        rotary_pos_emb=SimpleNamespace(get_cached_cos_sin=cache),
+        get_query_key_value_tensors=lambda *_args, **_kwargs: (hidden, hidden, hidden, None, None),
+        core_attention=core,
+        offload_core_attention=True,
+        offload_attn_proj=True,
+        training=training_mode,
+        recompute_up_proj=False,
+        output_projection_local_groups=2,
+        _apply_linear_o_group_proj=o_group_proj,
+        linear_proj=linear_proj,
+    )
+
+    output, bias = hybrid.DSv4HybridAttention.forward(model, hidden, None)
+    assert bias is None
+    torch.testing.assert_close(output, hidden * 30)
+    output.sum().backward()
+    torch.testing.assert_close(hidden.grad, torch.full_like(hidden, 30))
+
+    attn_proj_mgr = [m for m in recorded_interfaces if m.name == "attn_proj"]
+    assert len(attn_proj_mgr) == 1
+    assert attn_proj_mgr[0].enabled is training_mode
+    # Both core_attn_out (input to linear_o_group_proj) and grouped_out (input to linear_proj)
+    # must be released at the attn_proj group boundary.
+    assert len(attn_proj_mgr[0].forced_released) == 2
+    assert tuple(attn_proj_mgr[0].forced_released[0].shape) == (4, 1, 4)
+    assert tuple(attn_proj_mgr[0].forced_released[1].shape) == (4, 1, 4)
+    # Verify both projections execute inside the attn_proj offload context.
+    enter_idx = events.index(("attn_proj", "enter", training_mode))
+    exit_idx = events.index(("attn_proj", "exit", training_mode))
+    og_idx = events.index(("o_group_proj", (4, 1, 2, 2)))
+    lp_idx = events.index(("linear_proj", (4, 1, 4)))
+    assert enter_idx < og_idx < lp_idx < exit_idx
+

@@ -684,20 +684,29 @@ class DSv4HybridAttention(Attention):
                 core_attn_out = torch.cat([content_part, rot_part], dim=-1)
             core_attn_out = core_attn_out.view(seq_len, core_attn_out.size(1), -1)
 
-        # Grouped output
-        core_attn_out = core_attn_out.view(
-            core_attn_out.size(0), core_attn_out.size(1), self.output_projection_local_groups, -1
-        )
-        core_attn_out = self._apply_linear_o_group_proj(core_attn_out)
-        core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
-
         # =================
         # Output. [sq, b, h]
         # =================
-        attn_proj_manager = off_interface(self.offload_attn_proj, core_attn_out, "attn_proj")
+        # Wrap both the grouped output projection and linear_proj under ``attn_proj`` so
+        # the shared ``core_attn_out`` storage saved by ``core_attention`` and
+        # ``linear_o_group_proj`` is offloaded and released together with the intermediate
+        # grouped projection output.
+        attn_proj_manager = off_interface(
+            self.offload_attn_proj and self.training, core_attn_out, "attn_proj"
+        )
         with attn_proj_manager as core_attn_out:
-            output, bias = self.linear_proj(core_attn_out)
-        output = attn_proj_manager.group_offload(output, forced_released_tensors=[core_attn_out])
+            grouped_in = core_attn_out.view(
+                core_attn_out.size(0),
+                core_attn_out.size(1),
+                self.output_projection_local_groups,
+                -1,
+            )
+            grouped_out = self._apply_linear_o_group_proj(grouped_in)
+            grouped_out = grouped_out.reshape(*grouped_out.shape[:-2], -1)
+            output, bias = self.linear_proj(grouped_out)
+        output = attn_proj_manager.group_offload(
+            output, forced_released_tensors=[core_attn_out, grouped_out]
+        )
 
         return output, bias
 
