@@ -3447,7 +3447,9 @@ def _get_model_pg_collection(
     return pg_collection
 
 
-def _configure_optimizer_state_offload(config, optimizer):
+def _configure_optimizer_state_offload(
+    config, optimizer, *, defer_late_prefetch_until_empty_cache: bool = False
+):
     """Install one state-prefetch hook while preserving the caller's grad finalizer."""
     optimizer_config = getattr(optimizer, "config", None)
     enabled = bool(
@@ -3456,7 +3458,14 @@ def _configure_optimizer_state_offload(config, optimizer):
     )
     finalizer = getattr(config, "finalize_model_grads_func", None)
     previous_optimizer = getattr(finalizer, "_state_offload_optimizer", None)
-    if previous_optimizer is optimizer and enabled:
+    previous_defer_late_prefetch = getattr(
+        finalizer, "_state_offload_defer_late_prefetch", False
+    )
+    if (
+        previous_optimizer is optimizer
+        and enabled
+        and previous_defer_late_prefetch == defer_late_prefetch_until_empty_cache
+    ):
         return True
     base_finalizer = getattr(finalizer, "_state_offload_base_finalizer", finalizer)
     if not enabled:
@@ -3473,12 +3482,15 @@ def _configure_optimizer_state_offload(config, optimizer):
         if not prefetch_after_finalize:
             optimizer.prefetch_optimizer_state_for_gradient_finalization()
         result = base_finalizer(*args, **kwargs)
-        if prefetch_after_finalize:
+        if prefetch_after_finalize and not defer_late_prefetch_until_empty_cache:
             optimizer.prefetch_optimizer_state_for_gradient_finalization()
         return result
 
     finalize_with_state_prefetch._state_offload_optimizer = optimizer
     finalize_with_state_prefetch._state_offload_base_finalizer = base_finalizer
+    finalize_with_state_prefetch._state_offload_defer_late_prefetch = (
+        defer_late_prefetch_until_empty_cache
+    )
     config.finalize_model_grads_func = finalize_with_state_prefetch
     return True
 
@@ -3523,7 +3535,19 @@ def train_step(
             and optim_instance.ddp_config.overlap_param_gather
         )
     ]
-    chunked_state_offload = _configure_optimizer_state_offload(config, optimizer)
+    defer_late_prefetch_until_empty_cache = bool(
+        getattr(
+            getattr(optimizer, "config", None),
+            "optimizer_state_offload_prefetch_after_grad_finalize",
+            False,
+        )
+        and getattr(cfg.train, "empty_unused_memory_level", 0) >= 1
+    )
+    chunked_state_offload = _configure_optimizer_state_offload(
+        config,
+        optimizer,
+        defer_late_prefetch_until_empty_cache=defer_late_prefetch_until_empty_cache,
+    )
     sync_before_master_offload = (
         chunked_state_offload
         and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
@@ -3727,6 +3751,9 @@ def train_step(
     # Empty unused memory.
     if cfg.train.empty_unused_memory_level >= 1:
         torch.cuda.empty_cache()
+
+    if chunked_state_offload and defer_late_prefetch_until_empty_cache:
+        optimizer.prefetch_optimizer_state_for_gradient_finalization()
 
     # Vision gradients.
     if args.vision_pretraining and args.vision_pretraining_type == "dino":
