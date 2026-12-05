@@ -54,29 +54,47 @@ class PackedSeqParams:
         cu_seqlens = (
             self.cu_seqlens_q_padded if self.cu_seqlens_q_padded is not None else self.cu_seqlens_q
         )
-        if isinstance(cu_seqlens, Tensor) and self.total_tokens is not None:
-            total_tokens_tensor = torch.tensor(
-                [self.total_tokens], dtype=cu_seqlens.dtype, device=cu_seqlens.device
-            )
-            # Example: [0, 5, 7, 11] -> [0, 5, 7, 11, 16]
-            cu_seqlens_with_max = torch.cat([cu_seqlens, total_tokens_tensor])
-            # Example: [0, 5, 7, 11, 16] -> [5, 2, 4, 5]
-            seq_lengths = cu_seqlens_with_max[1:] - cu_seqlens_with_max[:-1]
-            # Clamp to non-negative: cu_seqlens_q_padded may not be strictly
-            # monotonic when context parallelism slices sequences across ranks,
-            # or when padded cumulative lengths exceed total_tokens (e.g. the
-            # appended total_tokens sentinel is smaller than cu_seqlens[-1]
-            # due to padding). In either case the diff can go negative, which
-            # causes torch.repeat_interleave to fail.
-            seq_lengths = seq_lengths.clamp(min=0)
-            # Example: [5, 2, 4, 5] -> [0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3]
-            self.seq_idx = (
-                torch.repeat_interleave(
-                    torch.arange(seq_lengths.numel(), device=cu_seqlens.device), seq_lengths
+        if self.seq_idx is None and isinstance(cu_seqlens, Tensor) and self.total_tokens is not None:
+            if cu_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
+                # Avoid unpinned H2D copies and repeat_interleave's host-sync sum()
+                # during CUDA graph capture.
+                if self.total_tokens == 0:
+                    self.seq_idx = torch.empty(
+                        (1, 0), dtype=torch.int32, device=cu_seqlens.device
+                    )
+                else:
+                    cu_monotone = torch.cummax(cu_seqlens, dim=0).values
+                    positions = torch.arange(
+                        self.total_tokens, dtype=cu_monotone.dtype, device=cu_monotone.device
+                    )
+                    self.seq_idx = (
+                        torch.searchsorted(cu_monotone[1:].contiguous(), positions, right=True)
+                        .to(torch.int32)
+                        .unsqueeze(0)
+                    )
+            else:
+                total_tokens_tensor = torch.tensor(
+                    [self.total_tokens], dtype=cu_seqlens.dtype, device=cu_seqlens.device
                 )
-                .to(torch.int32)
-                .unsqueeze(0)  # Add a batch dimension
-            )
+                # Example: [0, 5, 7, 11] -> [0, 5, 7, 11, 16]
+                cu_seqlens_with_max = torch.cat([cu_seqlens, total_tokens_tensor])
+                # Example: [0, 5, 7, 11, 16] -> [5, 2, 4, 5]
+                seq_lengths = cu_seqlens_with_max[1:] - cu_seqlens_with_max[:-1]
+                # Clamp to non-negative: cu_seqlens_q_padded may not be strictly
+                # monotonic when context parallelism slices sequences across ranks,
+                # or when padded cumulative lengths exceed total_tokens (e.g. the
+                # appended total_tokens sentinel is smaller than cu_seqlens[-1]
+                # due to padding). In either case the diff can go negative, which
+                # causes torch.repeat_interleave to fail.
+                seq_lengths = seq_lengths.clamp(min=0)
+                # Example: [5, 2, 4, 5] -> [0, 0, 0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3]
+                self.seq_idx = (
+                    torch.repeat_interleave(
+                        torch.arange(seq_lengths.numel(), device=cu_seqlens.device), seq_lengths
+                    )
+                    .to(torch.int32)
+                    .unsqueeze(0)  # Add a batch dimension
+                )
 
 
 def resolve_cp_group(

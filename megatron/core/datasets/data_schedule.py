@@ -379,6 +379,25 @@ class DpBalancedScheduler(BasePackingScheduler):
                 dev,
                 is_dynamic_cp=self.is_dynamic_cp,
             )
+            if (
+                not self.is_dynamic_cp
+                and getattr(config, "cuda_graph_impl", "none") == "full_iteration"
+            ):
+                # Pre-build and pad static THD tensors before FullCudaGraphWrapper.data_read()
+                # copies them into static graph input buffers, avoiding host-sync .item() calls
+                # during CUDA graph capture.
+                for sample in new_samples:
+                    sample['padding_mask'] = _build_thd_padding_mask(
+                        sample['cu_seqlens'], sample['cu_seqlens_padded']
+                    )
+                    _sanitize_thd_padding_values(sample, sample['padding_mask'])
+                    pad_packed_batch_before_cp_slice(
+                        sample, config, self.cp_size, tp_group.size()
+                    )
+                    sample['static_max_seqlen'] = int(sample['max_seqlen'].item())
+                    sample['static_total_tokens'] = int(sample['cu_seqlens_padded'][-1].item())
+                    if 'local_cp_size' in sample:
+                        sample['static_local_cp_size'] = int(sample['local_cp_size'].item())
 
             # Step 6: Calculate FLOPs info from real tokens. Padded lengths only size
             # the schedule and the packed buffers.
@@ -712,7 +731,7 @@ def get_batch_on_this_rank_for_sequence_packing(
 
     # Build padding_mask before CP slicing while tensors still have the full
     # packed length represented by cu_seqlens_padded[-1].
-    if is_tp_rank_0:
+    if is_tp_rank_0 and 'padding_mask' not in batch:
         batch['padding_mask'] = _build_thd_padding_mask(
             batch['cu_seqlens'], batch['cu_seqlens_padded']
         )
@@ -873,7 +892,10 @@ def get_batch_on_this_rank_for_sequence_packing(
                 values = cp_batch.get_batch(layout)
                 params.cu_seqlens_q = params.cu_seqlens_kv = values["cu_seqlens"].squeeze(0)
                 bound = params.cu_seqlens_q_padded[-1].to(torch.int32)
-                params.max_seqlen_q = params.max_seqlen_kv = int(bound.item())
+                static_bound = values.get("static_total_tokens")
+                params.max_seqlen_q = params.max_seqlen_kv = (
+                    static_bound if static_bound is not None else int(bound.item())
+                )
                 params.pad_between_seqs = True
                 values["max_seqlen"] = bound
         return cp_batch

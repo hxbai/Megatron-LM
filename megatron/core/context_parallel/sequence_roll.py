@@ -195,7 +195,7 @@ def prepare_contiguous_sequence_roll(tensors, cp_group, packed_seq_params, width
         raise ValueError("Token fields require matching sequence lengths/devices and no gradients.")
     valid = _continuation_mask(reference, packed_seq_params, cp_group, -1)
     rank, size = cp_group.rank(), cp_group.size()
-    last = torch.tensor((rank + 1) * length - 1, device=reference.device)
+    last = torch.full((1,), (rank + 1) * length - 1, dtype=torch.int64, device=reference.device)
     real = packed_seq_params.cu_seqlens_q
     physical = packed_seq_params.cu_seqlens_q_padded
     physical = real if physical is None else physical

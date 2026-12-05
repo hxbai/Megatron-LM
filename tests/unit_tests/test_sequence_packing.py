@@ -1070,3 +1070,79 @@ def test_wrap_data_iterator_raises_stop_iteration_on_every_rank(tp):
     finally:
         Utils.destroy_model_parallel()
         unset_global_variables()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for graph capture.")
+def test_packed_seq_params_and_dp_balanced_full_iteration_cuda_graph_capture():
+    """dp_balanced THD preparation and PackedSeqParams must be capturable in full_iteration CG."""
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    # 1) PackedSeqParams.__post_init__ must match eager bit-for-bit during CUDA graph capture.
+    cu = torch.tensor([0, 5, 7, 11, 11], dtype=torch.int32, device=device)
+    eager_params = PackedSeqParams(
+        qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_q_padded=cu, total_tokens=16
+    )
+    capture_stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=capture_stream):
+        captured_params = PackedSeqParams(
+            qkv_format="thd", cu_seqlens_q=cu, cu_seqlens_q_padded=cu, total_tokens=16
+        )
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(captured_params.seq_idx, eager_params.seq_idx, rtol=0, atol=0)
+
+    # 2) wrap_data_iterator pre-pads and caches static metadata for full_iteration CG capture.
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        pg = ProcessGroupCollection.use_mpu_process_groups()
+        config = SimpleNamespace(
+            sequence_packing_scheduler="dp_balanced",
+            max_seqlen_per_dp_cp_rank=64,
+            pad_packed_seq_alignment="max",
+            cuda_graph_thd_max_packed_sequences=4,
+            cuda_graph_impl="full_iteration",
+            linear_cp_layout="contiguous",
+            attention_cp_layout="contiguous",
+            sequence_parallel=False,
+            virtual_pipeline_model_parallel_size=None,
+            pipeline_model_parallel_layout=None,
+            mtp_num_layers=None,
+            fp8=None,
+            fp8_recipe=None,
+        )
+        tokens = torch.arange(32, dtype=torch.int64, device=device)
+        sample = {
+            "tokens": tokens,
+            "labels": tokens + 1,
+            "loss_mask": torch.ones(32, dtype=torch.float32, device=device),
+            "position_ids": tokens,
+            "cu_seqlens": torch.tensor([0, 32], dtype=torch.int32, device=device),
+        }
+        raw_iter = RerunDataIterator(iter([dict(sample), dict(sample)]))
+        packed_iter, num_mbs, _, _ = wrap_data_iterator(raw_iter, config, 1, pg_collection=pg)
+        assert num_mbs == 1
+        static_batch = next(packed_iter)
+        assert "padding_mask" in static_batch
+        assert static_batch["static_total_tokens"] == 64
+        assert static_batch["static_max_seqlen"] == 64
+        assert static_batch["tokens"].numel() == 64
+
+        cap_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cap_graph, stream=capture_stream):
+            cp_batch = get_batch_on_this_rank_for_sequence_packing(
+                iter([dict(static_batch)]),
+                pg_collection=pg,
+                config=config,
+                return_context_parallel_batch=True,
+            )
+        cap_graph.replay()
+        torch.cuda.synchronize()
+        params = cp_batch.packed_seq_params_by_layout["contiguous"]
+        assert params.total_tokens == 64
+        assert params.max_seqlen_q == 64
+    finally:
+        Utils.destroy_model_parallel()
+        unset_global_variables()
+

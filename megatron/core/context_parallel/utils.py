@@ -183,8 +183,23 @@ def _build_packed_seq_params(
         else physical_cu_seqlens
     )
 
-    max_seqlen = int(batch['max_seqlen'].item())
+    static_max_seqlen = batch.get('static_max_seqlen')
+    max_seqlen = (
+        static_max_seqlen if static_max_seqlen is not None else int(batch['max_seqlen'].item())
+    )
     local_cp_size = batch.get('local_cp_size')
+    static_local_cp_size = batch.get('static_local_cp_size')
+    resolved_local_cp_size = (
+        static_local_cp_size
+        if static_local_cp_size is not None
+        else (int(local_cp_size.item()) if local_cp_size is not None else None)
+    )
+    static_total_tokens = batch.get('static_total_tokens')
+    total_tokens = (
+        static_total_tokens
+        if static_total_tokens is not None
+        else int(physical_cu_seqlens[-1].item())
+    )
     return PackedSeqParams(
         qkv_format="thd",
         cu_seqlens_q=qkv_cu_seqlens,
@@ -193,10 +208,10 @@ def _build_packed_seq_params(
         cu_seqlens_kv_padded=cu_seqlens_padded,
         max_seqlen_q=max_seqlen,
         max_seqlen_kv=max_seqlen,
-        local_cp_size=int(local_cp_size.item()) if local_cp_size is not None else None,
+        local_cp_size=resolved_local_cp_size,
         cp_group=batch.get('dynamic_cp_group'),
         tp_cp_group=tp_cp_group,
-        total_tokens=int(physical_cu_seqlens[-1].item()),
+        total_tokens=total_tokens,
         tokens_per_sample=tokens_per_sample,
         pad_between_seqs=pad_between_seqs,
     )
