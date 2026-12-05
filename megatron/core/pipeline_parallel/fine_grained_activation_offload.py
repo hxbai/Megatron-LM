@@ -2,9 +2,10 @@
 
 import logging
 import math
+import weakref
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import torch
 from torch.autograd.graph import saved_tensors_hooks
@@ -454,6 +455,122 @@ class OffloadTensorPool:
         self.clear()
 
 
+class _SharedStorageWitness:
+    """Tracks weak tensor witnesses proving a GPU storage stayed live and unmodified."""
+
+    __slots__ = ("storage_key", "witnesses")
+
+    def __init__(self, storage_key: Tuple[torch.device, int, int, int]):
+        self.storage_key = storage_key
+        # Entries are (weakref(tensor), tensor._version) captured while the
+        # underlying storage is known to be live and unmodified.
+        self.witnesses: list[Tuple[weakref.ReferenceType, int]] = []
+
+    def add_witness(self, tensor: torch.Tensor) -> None:
+        """Record weak references to ``tensor`` (and its root base view, if any)."""
+        base = tensor._base if tensor._base is not None else tensor
+        self.witnesses.append((weakref.ref(base), base._version))
+        if base is not tensor:
+            self.witnesses.append((weakref.ref(tensor), tensor._version))
+
+    def is_live_and_unmodified(self, candidate: torch.Tensor) -> bool:
+        """Return True iff witnesses prove ``candidate`` shares the exact live storage."""
+        device, data_ptr, nbytes, cdata = self.storage_key
+        if candidate.device != device:
+            return False
+        cand_storage = candidate.untyped_storage()
+        if (
+            cand_storage.data_ptr() != data_ptr
+            or cand_storage.nbytes() != nbytes
+            or cand_storage._cdata != cdata
+        ):
+            return False
+        alive_witnesses = []
+        matched = False
+        for ref, saved_version in self.witnesses:
+            witness = ref()
+            if witness is None:
+                continue
+            w_storage = witness.untyped_storage()
+            if (
+                w_storage.data_ptr() != data_ptr
+                or w_storage.nbytes() != nbytes
+                or w_storage._cdata != cdata
+            ):
+                continue
+            if witness._version != saved_version:
+                # An in-place mutation invalidated the offloaded backup.
+                self.witnesses = []
+                return False
+            alive_witnesses.append((ref, saved_version))
+            matched = True
+        self.witnesses = alive_witnesses
+        return matched
+
+
+class _SharedOffloadEntry(_SharedStorageWitness):
+    """Shared CPU backup and reloaded GPU buffer for one full-storage activation."""
+
+    __slots__ = (
+        "device",
+        "cpu_backup",
+        "use_cpu_pool",
+        "offload_event",
+        "offloaded_in_capture",
+        "producer_group",
+        "producer_tag",
+        "producer_view_meta",
+        "producer_tensor_meta",
+        "producer_dtype",
+        "producer_upgraded",
+        "pending_reloads",
+        "gpu_buffer",
+        "reload_event",
+    )
+
+    def __init__(
+        self,
+        device: torch.device,
+        cpu_backup: torch.Tensor,
+        use_cpu_pool: bool,
+        offload_event: torch.cuda.Event,
+        offloaded_in_capture: bool,
+        storage_key: Tuple[torch.device, int, int, int],
+        producer_group: "OffloadTensorGroup",
+        producer_tag: Any,
+        producer_view_meta: Optional[Tuple[torch.Size, Tuple[int, ...], int]],
+        producer_tensor_meta: Tuple[torch.Size, Tuple[int, ...], int],
+        producer_dtype: torch.dtype,
+    ):
+        super().__init__(storage_key)
+        self.device = device
+        self.cpu_backup = cpu_backup
+        self.use_cpu_pool = use_cpu_pool
+        self.offload_event = offload_event
+        self.offloaded_in_capture = offloaded_in_capture
+        self.producer_group = producer_group
+        self.producer_tag = producer_tag
+        self.producer_view_meta = producer_view_meta
+        self.producer_tensor_meta = producer_tensor_meta
+        self.producer_dtype = producer_dtype
+        self.producer_upgraded = False
+        self.pending_reloads = 1
+        self.gpu_buffer: Optional[torch.Tensor] = None
+        self.reload_event: Optional[torch.cuda.Event] = None
+
+
+class _SharedOffloadState(NamedTuple):
+    """Per-tensor view descriptor pointing at a shared CPU/GPU offload entry."""
+
+    device: torch.device
+    cpu_backup: Optional[torch.Tensor]
+    use_cpu_pool: bool
+    view_meta: Optional[Tuple[torch.Size, Tuple[int, ...], int]]
+    entry: _SharedOffloadEntry
+    dtype: torch.dtype
+    tensor_meta: Tuple[torch.Size, Tuple[int, ...], int]
+
+
 class OffloadTensorGroup:
     """
     A group of tensors to be offloaded together.
@@ -469,10 +586,16 @@ class OffloadTensorGroup:
         self.is_offload_margin = False
         self.total_offload_bytes = 0
         self.total_tensor_count = 0
+        self.reused_offload_bytes = 0
+        self.reused_tensor_count = 0
         self._offload_info_collected = False
         # Warmup-only bookkeeping for redundant copies within this group.
         self.duplicate_storage_tensor_count = 0
         self.duplicate_storage_bytes = 0
+        # Transient cross-group deduplication bookkeeping cleared at commit/reset.
+        self._pending_shared_candidates: Dict[Tuple[torch.device, int, int, int], Tuple] = {}
+        self._warmup_full_storage_keys: set[Tuple[torch.device, int, int, int]] = set()
+        self._delayed_output_witnesses: list[Tuple[Tuple[torch.device, int, int, int], _SharedStorageWitness]] = []
         # Using memory pool is for the compatibility with cuda graph.
         # Variable MoE shapes bypass the shape/dtype cache. ChunkOffloadHandler
         # overrides this when the pool has fixed byte storage for cross-shape reuse.
@@ -509,6 +632,16 @@ class OffloadTensorGroup:
         """Account for a candidate transfer without allocating a CPU backup."""
         self.total_offload_bytes += num_bytes
         self.total_tensor_count += 1
+
+    def update_reused_offload_info(self, num_bytes: int):
+        """Account for a tensor whose storage is already backed by an earlier group."""
+        self.reused_offload_bytes += num_bytes
+        self.reused_tensor_count += 1
+
+    @property
+    def has_offloadable_tensors(self) -> bool:
+        """Return True if this group owns copied or reused offloaded activations."""
+        return (self.total_offload_bytes + self.reused_offload_bytes) > 0
 
     def set_duplicate_storage_info(self, tensor_count, duplicate_bytes):
         """Set redundant-copy statistics calculated for this group."""
@@ -729,7 +862,7 @@ class PipelineOffloadManager:
             eligible_offload_groups = [
                 group
                 for group in chunk.offload_groups
-                if group.offload and group.total_offload_bytes > 0
+                if group.offload and group.has_offloadable_tensors
             ]
             offloaded_groups_count = len(eligible_offload_groups)
             disabled_groups_count = int(
@@ -1036,10 +1169,40 @@ class ChunkOffloadHandler:
     @staticmethod
     def _allocate_reload_buffer(state):
         """An empty GPU buffer for an offloaded ``state``, allocated on the current stream."""
-        dev, cpu_backup, _, _ = state
+        if isinstance(state, _SharedOffloadState):
+            dev = state.entry.device
+            cpu_backup = state.entry.cpu_backup
+        else:
+            dev, cpu_backup, _, _ = state
         return torch.empty(
             cpu_backup.size(), dtype=cpu_backup.dtype, layout=cpu_backup.layout, device=dev
         )
+
+    @staticmethod
+    def _reconstruct_shared_view(
+        gpu_buffer: torch.Tensor, state: _SharedOffloadState
+    ) -> torch.Tensor:
+        """Reconstruct a tensor view from a shared full-storage reloaded GPU buffer."""
+        size, stride, storage_offset = state.tensor_meta
+        flat = gpu_buffer.reshape(-1)
+        if flat.dtype != state.dtype:
+            flat = flat.view(torch.uint8).view(state.dtype)
+        return flat.as_strided(size, stride, storage_offset)
+
+    @staticmethod
+    def _storage_key(tensor: torch.Tensor) -> Tuple[torch.device, int, int, int]:
+        """Return a unique identity key for a tensor's underlying GPU storage."""
+        storage = tensor.untyped_storage()
+        return (tensor.device, storage.data_ptr(), storage.nbytes(), storage._cdata)
+
+    @staticmethod
+    def _is_full_storage_tensor(tensor: torch.Tensor, view_meta) -> bool:
+        """Return True if offloading ``tensor`` copies the full storage from offset 0."""
+        if view_meta is not None:
+            return True
+        if not tensor.is_contiguous() or tensor.storage_offset() != 0:
+            return False
+        return tensor.numel() * tensor.element_size() == tensor.untyped_storage().nbytes()
 
     @_otel_trace_fn('activation_offload', 'megatron.activation.reload')
     def reload(self, state, non_blocking=None, stream=None, *, destination=None):
@@ -1096,6 +1259,12 @@ class ChunkOffloadHandler:
         self._max_inflight_offloads = max_inflight_offloads
         # group_name -> FIFO of offload events for that name (same cap for every name).
         self._offload_pending_by_name: Dict[str, deque] = defaultdict(deque)
+        # Cross-group shared storage deduplication maps (cleared each iteration in reset()).
+        self._shared_storage_by_key: Dict[Tuple[torch.device, int, int, int], _SharedOffloadEntry] = {}
+        self._warmup_shared_by_key: Dict[
+            Tuple[torch.device, int, int, int], _SharedStorageWitness
+        ] = {}
+        self._last_committed_group: Optional[OffloadTensorGroup] = None
 
     def reset(self):
         """Reset the chunk offload handler."""
@@ -1107,6 +1276,15 @@ class ChunkOffloadHandler:
         # Clear the pending-event FIFO at iter boundary so we never wait on
         # an event recorded in a previous (non-captured) iteration.
         self._offload_pending_by_name.clear()
+        for entry in self._shared_storage_by_key.values():
+            entry.gpu_buffer = None
+            entry.cpu_backup = None
+        self._shared_storage_by_key.clear()
+        self._warmup_shared_by_key.clear()
+        self._last_committed_group = None
+        for group in self.offload_groups:
+            group._pending_shared_candidates.clear()
+            group._delayed_output_witnesses.clear()
 
     def find_group_with_name(
         self, groups: list[OffloadTensorGroup], name: str, start_index: int = 0
@@ -1182,10 +1360,172 @@ class ChunkOffloadHandler:
         group_id, idx = tensor_tag
         tensor = self.offload_groups[group_id - 1].pop_tensor(tensor_tag)
         # If tensor is offloaded (stored as tuple), reload it
-        if isinstance(tensor, tuple):
+        if isinstance(tensor, _SharedOffloadState):
+            tensor = self._reload_shared_state(tensor)
+        elif isinstance(tensor, tuple):
             tensor = self.reload(tensor)
         debug_rank(f"--------tensor_pop {tensor.shape}")
         return tensor
+
+    def _reload_shared_state(self, state: _SharedOffloadState) -> torch.Tensor:
+        """Reload or reuse a shared offloaded activation on the current stream."""
+        entry = state.entry
+        cur_stream = torch.cuda.current_stream()
+        if entry.gpu_buffer is None:
+            if not is_graph_capturing() and entry.offload_event is not None:
+                cur_stream.wait_event(entry.offload_event)
+            raw_state = (entry.device, entry.cpu_backup, entry.use_cpu_pool, None)
+            entry.gpu_buffer = self.reload(raw_state, stream=cur_stream)
+            entry.cpu_backup = None
+            reload_evt = torch.cuda.Event()
+            reload_evt.record(cur_stream)
+            entry.reload_event = reload_evt
+        elif not is_graph_capturing() and entry.reload_event is not None:
+            cur_stream.wait_event(entry.reload_event)
+        recovered = self._reconstruct_shared_view(entry.gpu_buffer, state)
+        entry.pending_reloads -= 1
+        if entry.pending_reloads == 0:
+            entry.gpu_buffer = None
+        return recovered
+
+    def _find_live_shared_entry(self, tensor: torch.Tensor) -> Optional[_SharedOffloadEntry]:
+        """Return an active shared offload entry matching ``tensor``, or None."""
+        key = self._storage_key(tensor)
+        if key[1] == 0 or key[2] == 0:
+            return None
+        entry = self._shared_storage_by_key.get(key)
+        if entry is None or entry.cpu_backup is None:
+            return None
+        if (
+            not entry.producer_upgraded
+            and entry.producer_tag not in entry.producer_group._tensors
+        ):
+            self._shared_storage_by_key.pop(key, None)
+            return None
+        if entry.offloaded_in_capture != is_graph_capturing():
+            return None
+        if key[2] % tensor.element_size() != 0:
+            return None
+        if not entry.is_live_and_unmodified(tensor):
+            self._shared_storage_by_key.pop(key, None)
+            return None
+        return entry
+
+    def _has_live_shared_storage(self, tensor: torch.Tensor) -> bool:
+        """Return True if an earlier group already covers ``tensor``'s live storage."""
+        if self._find_live_shared_entry(tensor) is not None:
+            return True
+        key = self._storage_key(tensor)
+        if key[1] == 0 or key[2] == 0:
+            return False
+        if key[2] % tensor.element_size() != 0:
+            return False
+        witness = self._warmup_shared_by_key.get(key)
+        if witness is None:
+            return False
+        if not witness.is_live_and_unmodified(tensor):
+            self._warmup_shared_by_key.pop(key, None)
+            return False
+        return True
+
+    def _publish_shared_candidate(
+        self,
+        group: OffloadTensorGroup,
+        key: Tuple[torch.device, int, int, int],
+        witness_obj: _SharedStorageWitness,
+    ) -> None:
+        """Promote a pending full-storage candidate from ``group`` into the active map."""
+        candidate = group._pending_shared_candidates.get(key)
+        if candidate is None:
+            return
+        tensor_tag, state, tensor_meta, tensor_dtype, captured = candidate
+        dev, cpu_backup, use_cpu_pool, view_meta = state
+        entry = _SharedOffloadEntry(
+            device=dev,
+            cpu_backup=cpu_backup,
+            use_cpu_pool=use_cpu_pool,
+            offload_event=group._offload_event,
+            offloaded_in_capture=captured,
+            storage_key=key,
+            producer_group=group,
+            producer_tag=tensor_tag,
+            producer_view_meta=view_meta,
+            producer_tensor_meta=tensor_meta,
+            producer_dtype=tensor_dtype,
+        )
+        entry.witnesses = list(witness_obj.witnesses)
+        self._shared_storage_by_key[key] = entry
+
+    def register_group_output_witness(self, name: str, output_tensor: Any) -> None:
+        """Attach a weak witness on the group output for cross-group storage dedup."""
+        if not self.do_offload:
+            return
+        group = None
+        if self._last_committed_group is not None and self._last_committed_group._name == name:
+            group = self._last_committed_group
+            self._last_committed_group = None
+            is_delayed = False
+        else:
+            for pending in reversed(self._groups_to_offload):
+                if pending._name == name:
+                    group = pending
+                    break
+            is_delayed = group is not None
+        if group is None:
+            return
+        if not isinstance(output_tensor, torch.Tensor) or output_tensor.device.type != "cuda":
+            if not is_delayed:
+                group._pending_shared_candidates.clear()
+                group._warmup_full_storage_keys.clear()
+            return
+        key = self._storage_key(output_tensor)
+        if key[1] == 0 or key[2] == 0:
+            if not is_delayed:
+                group._pending_shared_candidates.clear()
+                group._warmup_full_storage_keys.clear()
+            return
+        witness = _SharedStorageWitness(key)
+        witness.add_witness(output_tensor)
+        if is_delayed:
+            group._delayed_output_witnesses.append((key, witness))
+            return
+        if key in group._pending_shared_candidates:
+            self._publish_shared_candidate(group, key, witness)
+        elif self.is_warmup and key in group._warmup_full_storage_keys:
+            self._warmup_shared_by_key[key] = witness
+        group._pending_shared_candidates.clear()
+        group._warmup_full_storage_keys.clear()
+
+    def propagate_storage_witness(self, input_tensor: Any, output_tensor: Any) -> None:
+        """Carry live storage witnesses across autograd boundary ops (e.g. group_start)."""
+        if not self.do_offload:
+            return
+        if (
+            not isinstance(input_tensor, torch.Tensor)
+            or not isinstance(output_tensor, torch.Tensor)
+            or input_tensor.device.type != "cuda"
+            or output_tensor.device.type != "cuda"
+        ):
+            return
+        key = self._storage_key(input_tensor)
+        if key[1] == 0 or key[2] == 0 or self._storage_key(output_tensor) != key:
+            return
+        entry = self._shared_storage_by_key.get(key)
+        if entry is not None:
+            if entry.is_live_and_unmodified(input_tensor):
+                entry.add_witness(output_tensor)
+            else:
+                self._shared_storage_by_key.pop(key, None)
+        witness = self._warmup_shared_by_key.get(key)
+        if witness is not None:
+            if witness.is_live_and_unmodified(input_tensor):
+                witness.add_witness(output_tensor)
+            else:
+                self._warmup_shared_by_key.pop(key, None)
+        for pending in self._groups_to_offload:
+            for delayed_key, delayed_witness in pending._delayed_output_witnesses:
+                if delayed_key == key and delayed_witness.is_live_and_unmodified(input_tensor):
+                    delayed_witness.add_witness(output_tensor)
 
     def tensor_need_offloading_checker(self, tensor):
         """Check if the tensor needs to be offloaded."""
@@ -1210,21 +1550,81 @@ class ChunkOffloadHandler:
         debug_rank("------bulk_offload_group")
         nvtx_msg = "activation offloading " + group_to_offload._name
         nvtx_range_push(nvtx_msg)
+        group_to_offload._pending_shared_candidates.clear()
+        captured = is_graph_capturing()
         with torch.cuda.stream(self.d2h_stream):
             if self.is_warmup:
                 self._collect_offload_info(group_to_offload)
             for tensor_tag, tensor_on_device in group_to_offload._tensors.items():
-                if self.tensor_need_offloading_checker(tensor_on_device):
-                    state = self.offload(
-                        tensor_on_device,
-                        use_cpu_pool=group_to_offload.use_cpu_pool,
-                        stream=self.d2h_stream,
+                if not self.tensor_need_offloading_checker(tensor_on_device):
+                    continue
+                shared_entry = self._find_live_shared_entry(tensor_on_device)
+                if shared_entry is not None:
+                    if not shared_entry.producer_upgraded:
+                        producer_state = _SharedOffloadState(
+                            device=shared_entry.device,
+                            cpu_backup=None,
+                            use_cpu_pool=shared_entry.use_cpu_pool,
+                            view_meta=shared_entry.producer_view_meta,
+                            entry=shared_entry,
+                            dtype=shared_entry.producer_dtype,
+                            tensor_meta=shared_entry.producer_tensor_meta,
+                        )
+                        shared_entry.producer_group.push_tensor(
+                            shared_entry.producer_tag, producer_state
+                        )
+                        shared_entry.producer_upgraded = True
+                    shared_entry.pending_reloads += 1
+                    view_meta = self._get_offload_view_meta(tensor_on_device)
+                    tensor_meta = (
+                        tensor_on_device.size(),
+                        tensor_on_device.stride(),
+                        tensor_on_device.storage_offset(),
                     )
-                    # record_stream on the view marks the shared storage
-                    # allocation, so this also covers base-storage offloads.
+                    shared_state = _SharedOffloadState(
+                        device=shared_entry.device,
+                        cpu_backup=None,
+                        use_cpu_pool=shared_entry.use_cpu_pool,
+                        view_meta=view_meta,
+                        entry=shared_entry,
+                        dtype=tensor_on_device.dtype,
+                        tensor_meta=tensor_meta,
+                    )
+                    # Keep the shared GPU block alive until the producer's D2H copy finishes.
                     tensor_on_device.record_stream(self.d2h_stream)
-                    group_to_offload.push_tensor(tensor_tag, state)
+                    group_to_offload.push_tensor(tensor_tag, shared_state)
+                    continue
+
+                state = self.offload(
+                    tensor_on_device,
+                    use_cpu_pool=group_to_offload.use_cpu_pool,
+                    stream=self.d2h_stream,
+                )
+                # record_stream on the view marks the shared storage
+                # allocation, so this also covers base-storage offloads.
+                tensor_on_device.record_stream(self.d2h_stream)
+                group_to_offload.push_tensor(tensor_tag, state)
+                if self._is_full_storage_tensor(tensor_on_device, state[3]):
+                    key = self._storage_key(tensor_on_device)
+                    if key[1] != 0 and key[2] != 0 and key not in group_to_offload._pending_shared_candidates:
+                        tensor_meta = (
+                            tensor_on_device.size(),
+                            tensor_on_device.stride(),
+                            tensor_on_device.storage_offset(),
+                        )
+                        group_to_offload._pending_shared_candidates[key] = (
+                            tensor_tag,
+                            state,
+                            tensor_meta,
+                            tensor_on_device.dtype,
+                            captured,
+                        )
             group_to_offload.record_offload_event(self.d2h_stream)
+        if group_to_offload._delayed_output_witnesses:
+            for delayed_key, delayed_witness in group_to_offload._delayed_output_witnesses:
+                self._publish_shared_candidate(group_to_offload, delayed_key, delayed_witness)
+            group_to_offload._delayed_output_witnesses.clear()
+            group_to_offload._pending_shared_candidates.clear()
         nvtx_range_pop(nvtx_msg)
         # Under full-iteration CG capture, the main stream may not wait on d2h
         # events; optional max-inflight enqueues each group's offload event and
@@ -1251,9 +1651,17 @@ class ChunkOffloadHandler:
             if not self.tensor_need_offloading_checker(tensor):
                 continue
             storage = tensor.untyped_storage()
-            full_storage = self._get_offload_view_meta(tensor) is not None
+            view_meta = self._get_offload_view_meta(tensor)
+            full_storage = view_meta is not None
             num_bytes = storage.nbytes() if full_storage else tensor.numel() * tensor.element_size()
+            if self._has_live_shared_storage(tensor):
+                group.update_reused_offload_info(num_bytes)
+                continue
             group.update_offload_info(num_bytes)
+            if self._is_full_storage_tensor(tensor, view_meta):
+                key = self._storage_key(tensor)
+                if key[1] != 0 and key[2] != 0:
+                    group._warmup_full_storage_keys.add(key)
             record = storage_records[(tensor.device, storage.data_ptr(), storage.nbytes())]
             record["storage_bytes"] = storage.nbytes()
             record["transfer_count"] += 1
@@ -1309,22 +1717,64 @@ class ChunkOffloadHandler:
         nvtx_msg = "activation reloading " + group_to_reload._name
         nvtx_range_push(nvtx_msg)
         consumer_stream = torch.cuda.current_stream()
-        staged = [
-            (tensor_tag, state, self._allocate_reload_buffer(state))
-            for tensor_tag, state in group_to_reload._tensors.items()
-            if isinstance(state, tuple)  # only tensors that were offloaded
-        ]
+        staged = []
+        reused = []
+        staged_entries = set()
+        extra_offload_events = []
+        extra_reload_events = []
+        for tensor_tag, state in group_to_reload._tensors.items():
+            if not isinstance(state, tuple):
+                continue
+            if isinstance(state, _SharedOffloadState):
+                entry = state.entry
+                if entry.gpu_buffer is not None:
+                    if entry.reload_event is not None:
+                        extra_reload_events.append(entry.reload_event)
+                    reused.append((tensor_tag, state))
+                elif entry in staged_entries:
+                    reused.append((tensor_tag, state))
+                else:
+                    staged_entries.add(entry)
+                    if entry.offload_event is not None:
+                        extra_offload_events.append(entry.offload_event)
+                    staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
+            else:
+                staged.append((tensor_tag, state, self._allocate_reload_buffer(state)))
         self.h2d_stream.wait_stream(consumer_stream)
         if not is_graph_capturing():
             # The offload event is recorded outside the graph; under capture the H2D stream is
             # already ordered behind the capturing stream (on_group_start_backward).
             group_to_reload.wait_offload_event(self.h2d_stream)
+            for evt in extra_offload_events:
+                self.h2d_stream.wait_event(evt)
+            for evt in extra_reload_events:
+                self.h2d_stream.wait_event(evt)
         with torch.cuda.stream(self.h2d_stream):
             for tensor_tag, state, gpu_tensor in staged:
-                recovered_tensor = self.reload(
-                    state, stream=self.h2d_stream, destination=gpu_tensor
-                )
+                if isinstance(state, _SharedOffloadState):
+                    entry = state.entry
+                    raw_state = (entry.device, entry.cpu_backup, entry.use_cpu_pool, None)
+                    raw_gpu = self.reload(raw_state, stream=self.h2d_stream, destination=gpu_tensor)
+                    entry.gpu_buffer = raw_gpu
+                    entry.cpu_backup = None
+                    entry.reload_event = group_to_reload._reload_event
+                    recovered_tensor = self._reconstruct_shared_view(raw_gpu, state)
+                    entry.pending_reloads -= 1
+                    if entry.pending_reloads == 0:
+                        entry.gpu_buffer = None
+                else:
+                    recovered_tensor = self.reload(
+                        state, stream=self.h2d_stream, destination=gpu_tensor
+                    )
                 debug_rank(f"----recovered_tensor {recovered_tensor.shape}")
+                group_to_reload.push_tensor(tensor_tag, recovered_tensor)
+            for tensor_tag, state in reused:
+                entry = state.entry
+                recovered_tensor = self._reconstruct_shared_view(entry.gpu_buffer, state)
+                entry.pending_reloads -= 1
+                if entry.pending_reloads == 0:
+                    entry.gpu_buffer = None
+                debug_rank(f"----reused recovered_tensor {recovered_tensor.shape}")
                 group_to_reload.push_tensor(tensor_tag, recovered_tensor)
             group_to_reload.record_reload_event(self.h2d_stream)
         self._groups_to_reload.pop()
@@ -1359,7 +1809,7 @@ class ChunkOffloadHandler:
                 (previous_count + 1) * self._activation_offload_fraction
             ) > math.ceil(previous_count * self._activation_offload_fraction)
             self._collect_offload_info(group)
-            return selected and group.total_offload_bytes > 0
+            return selected and group.has_offloadable_tensors
         # Don't offload if the group is marked as not offloadable
         if not group.offload:
             return False
@@ -1401,6 +1851,7 @@ class ChunkOffloadHandler:
                         release_tensor.untyped_storage().resize_(0)
         # A group commit is consumed even when policy keeps its tensors on GPU.
         self._groups_to_offload.remove(group_to_offload)
+        self._last_committed_group = group_to_offload
 
     def _drain_offload_pending(self, group_name: str) -> None:
         """For ``group_name``, have the main stream wait on older D2H events
@@ -1597,9 +2048,11 @@ def fine_grained_offloading_group_offload(
     cur_forward_chunk = PipelineOffloadManager.get_instance().cur_forward_chunk()
     if cur_forward_chunk is None:
         return tensor
-    return FineGrainedOffloadingGroupCommitFunction.apply(
+    output = FineGrainedOffloadingGroupCommitFunction.apply(
         tensor, cur_forward_chunk, name, forced_released_tensors, delay_offload
     )
+    cur_forward_chunk.register_group_output_witness(name, output)
+    return output
 
 
 def fine_grained_offloading_group_flush_delayed_groups():
@@ -1638,7 +2091,9 @@ def fine_grained_offloading_group_start(tensor, name=None):
     cur_forward_chunk = PipelineOffloadManager.get_instance().pop_forward_chunk(name=name)
     if cur_forward_chunk is None:
         return tensor
-    return FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
+    output = FineGrainedOffloadingGroupStartFunction.apply(tensor, cur_forward_chunk, name)
+    cur_forward_chunk.propagate_storage_witness(tensor, output)
+    return output
 
 
 class FineGrainedOffloadingBackwardRecordFunction(torch.autograd.Function):

@@ -763,6 +763,374 @@ def test_duplicate_storage_accounting_is_scoped_to_one_group():
         assert group.duplicate_storage_bytes == 0
 
 
+class _SaveOutputCoreAttnFn(torch.autograd.Function):
+    """Minimal autograd op mirroring Flash/DSA core attention: saves its output O for backward."""
+
+    @staticmethod
+    def forward(ctx, x, scale):
+        out = (x * scale).contiguous()
+        ctx.save_for_backward(out)
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        (out,) = ctx.saved_tensors
+        # Use saved `out` directly in gradient so any corrupted reload fails numerically.
+        return grad_out * (ctx.scale + 0.01 * out), None
+
+
+class _SaveInputProjFn(torch.autograd.Function):
+    """Minimal autograd op mirroring linear_o_group_proj/linear_proj: saves its input for backward."""
+
+    @staticmethod
+    def forward(ctx, x, weight):
+        ctx.save_for_backward(x, weight)
+        return torch.matmul(x, weight)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, weight = ctx.saved_tensors
+        grad_x = torch.matmul(grad_out, weight.transpose(-1, -2))
+        grad_w = torch.matmul(x.transpose(-1, -2), grad_out)
+        return grad_x, grad_w
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+@pytest.mark.parametrize("fraction", [0.5, 1.0])
+@pytest.mark.parametrize("buffer_size_gib", [0.0, 0.25])
+@pytest.mark.parametrize("delay_offload", [False, True])
+def test_cross_group_shared_storage_deduplicates_d2h_and_h2d(
+    monkeypatch, fraction, buffer_size_gib, delay_offload
+):
+    """Shared core_attn -> attn_proj output storage must be copied D2H and H2D only once."""
+    from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    off_interface.reset_instance()
+    num_layers = 4
+    torch.manual_seed(7)
+    x0 = torch.randn(32, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w1_list = [
+        torch.nn.Parameter(torch.randn(1, 64, 32, device="cuda", dtype=torch.bfloat16))
+        for _ in range(num_layers)
+    ]
+    w2_list = [
+        torch.nn.Parameter(torch.randn(1, 32, 64, device="cuda", dtype=torch.bfloat16))
+        for _ in range(num_layers)
+    ]
+    core_out_bytes = x0.numel() * x0.element_size()
+    grouped_out_bytes = (32 * 8 * 32) * x0.element_size()
+
+    def run_ref(inp):
+        h = inp
+        for layer_idx in range(num_layers):
+            h = _SaveOutputCoreAttnFn.apply(h, 1.0 + 0.1 * layer_idx)
+            h = h.reshape(32, 1, 8 * 64)
+            grouped_in = h.view(32, 8, 64)
+            grouped_out = _SaveInputProjFn.apply(grouped_in, w1_list[layer_idx])
+            h = _SaveInputProjFn.apply(grouped_out, w2_list[layer_idx])
+        return h
+
+    def run_offload(inp, *, replay=False):
+        off_interface.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=fraction,
+            buffer_size_gib=buffer_size_gib,
+        )
+        h = inp
+        released_core_outs = []
+        for layer_idx in range(num_layers):
+            if replay:
+                off_interface.enter_replay()
+            core_scope = off_interface(True, h, "core_attn")
+            with core_scope as cur_h:
+                core_out = _SaveOutputCoreAttnFn.apply(cur_h, 1.0 + 0.1 * layer_idx)
+            core_out = core_scope.group_offload(
+                core_out, forced_released_tensors=[], delay_offload=replay
+            )
+            # Reshape between groups mirrors DSv4HybridAttention THD reshape.
+            core_out = core_out.reshape(32, 1, 8 * 64)
+
+            proj_scope = off_interface(True, core_out, "attn_proj")
+            with proj_scope as proj_in:
+                grouped_in = proj_in.view(32, 8, 64)
+                grouped_out = _SaveInputProjFn.apply(grouped_in, w1_list[layer_idx])
+                h = _SaveInputProjFn.apply(grouped_out, w2_list[layer_idx])
+            h = proj_scope.group_offload(
+                h,
+                forced_released_tensors=[proj_in, grouped_out],
+                delay_offload=replay,
+            )
+            if replay:
+                off_interface.flush_delayed_groups()
+                off_interface.exit_replay()
+            released_core_outs.append(proj_in)
+        return h, released_core_outs
+
+    try:
+        ref_out = run_ref(x0)
+        ref_grads = torch.autograd.grad(ref_out.float().sum(), [x0, *w1_list, *w2_list])
+        ref_out = ref_out.detach()
+
+        # Warmup iteration
+        warm_out, _ = run_offload(x0, replay=False)
+        torch.cuda.synchronize()
+        warm_out.float().sum().backward()
+        torch.cuda.synchronize()
+        x0.grad = None
+        for w in (*w1_list, *w2_list):
+            w.grad = None
+        off_interface.reset()
+
+        mgr = PipelineOffloadManager.get_instance()
+        chunk = mgr._cached_chunks_backward[0]
+        offloaded_core = [g for g in chunk.offload_groups if g._name == "core_attn" and g.offload]
+        offloaded_proj = [g for g in chunk.offload_groups if g._name == "attn_proj" and g.offload]
+        # Margin disables the last pair; fraction selects a prefix of the remaining pairs.
+        assert len(offloaded_core) >= 1
+        assert len(offloaded_proj) >= 1
+        # Every attn_proj group that shares core_attn's output records ONLY grouped_out
+        # in total_offload_bytes and core_out in reused_offload_bytes.
+        for g in chunk.offload_groups:
+            if g._name == "core_attn":
+                assert g.total_offload_bytes == core_out_bytes
+                assert g.reused_offload_bytes == 0
+            else:
+                assert g.total_offload_bytes == grouped_out_bytes
+                assert g.reused_offload_bytes == core_out_bytes
+
+        # Steady-state iteration: measure actual D2H and H2D bytes copied.
+        transfers = record_offload_transfers(monkeypatch)
+        out, released_core_outs = run_offload(x0, replay=delay_offload)
+        torch.cuda.synchronize()
+
+        # Verify shared core_out GPU storage was released on offloaded layers.
+        for layer_idx in range(num_layers):
+            proj_group = chunk.offload_groups[2 * layer_idx + 1]
+            if proj_group.offload:
+                assert released_core_outs[layer_idx].untyped_storage().nbytes() == 0
+
+        out.float().sum().backward()
+        torch.cuda.synchronize()
+
+        expected_d2h = len(offloaded_core) * core_out_bytes + len(offloaded_proj) * grouped_out_bytes
+        assert transfers["d2h_bytes"] == expected_d2h
+        assert transfers["h2d_bytes"] == expected_d2h
+
+        torch.testing.assert_close(out, ref_out)
+        actual_grads = [x0.grad, *(w.grad for w in w1_list), *(w.grad for w in w2_list)]
+        for actual, expected in zip(actual_grads, ref_grads):
+            torch.testing.assert_close(actual, expected)
+
+        pool_status = mgr.cpu_tensor_pool.get_pool_status()
+        assert pool_status["global_stats"]["current_in_use"] == 0
+        if buffer_size_gib:
+            assert pool_status["fixed_buffer"]["live_bytes"] == 0
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_cross_group_shared_storage_only_tensor_still_releases_gpu_memory(monkeypatch):
+    """When attn_proj saves only core_attn_out, it must still release GPU storage with 0 extra copies."""
+    from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
+
+    Utils.initialize_model_parallel(tensor_model_parallel_size=1, pipeline_model_parallel_size=1)
+    off_interface.reset_instance()
+    num_layers = 3
+    torch.manual_seed(11)
+    x0 = torch.randn(16, 4, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    weights = [
+        torch.nn.Parameter(torch.randn(1, 64, 64, device="cuda", dtype=torch.bfloat16))
+        for _ in range(num_layers)
+    ]
+    core_out_bytes = x0.numel() * x0.element_size()
+
+    def run_ref(inp):
+        h = inp
+        for i in range(num_layers):
+            h = _SaveOutputCoreAttnFn.apply(h, 1.0 + 0.2 * i)
+            h = _SaveInputProjFn.apply(h, weights[i])
+        return h
+
+    def run_offload(inp):
+        off_interface.init_chunk_handler(
+            pp_rank=0,
+            vp_size=None,
+            vp_stage=None,
+            min_offloaded_tensor_size=1,
+            delta_offload_bytes_across_pp_ranks=0,
+            activation_offload_fraction=1.0,
+        )
+        h = inp
+        proj_inputs = []
+        for i in range(num_layers):
+            core_scope = off_interface(True, h, "core_attn")
+            with core_scope as cur_h:
+                core_out = _SaveOutputCoreAttnFn.apply(cur_h, 1.0 + 0.2 * i)
+            core_out = core_scope.group_offload(core_out, forced_released_tensors=[])
+
+            proj_scope = off_interface(True, core_out, "attn_proj")
+            with proj_scope as proj_in:
+                h = _SaveInputProjFn.apply(proj_in, weights[i])
+            h = proj_scope.group_offload(h, forced_released_tensors=[proj_in])
+            proj_inputs.append(proj_in)
+        return h, proj_inputs
+
+    try:
+        ref_out = run_ref(x0)
+        ref_grads = torch.autograd.grad(ref_out.float().sum(), [x0, *weights])
+        ref_out = ref_out.detach()
+
+        warm_out, _ = run_offload(x0)
+        torch.cuda.synchronize()
+        warm_out.float().sum().backward()
+        torch.cuda.synchronize()
+        x0.grad = None
+        for w in weights:
+            w.grad = None
+        off_interface.reset()
+
+        mgr = PipelineOffloadManager.get_instance()
+        chunk = mgr._cached_chunks_backward[0]
+        # attn_proj copies 0 new bytes (its sole tensor is reused), yet stays offload-eligible.
+        for g in chunk.offload_groups:
+            if g._name == "attn_proj":
+                assert g.total_offload_bytes == 0
+                assert g.reused_offload_bytes == core_out_bytes
+                assert g.has_offloadable_tensors
+        # First 2 layers are offloaded; last layer is the offload margin.
+        assert sum(g.offload for g in chunk.offload_groups if g._name == "attn_proj") == num_layers - 1
+
+        transfers = record_offload_transfers(monkeypatch)
+        out, proj_inputs = run_offload(x0)
+        torch.cuda.synchronize()
+
+        for i in range(num_layers - 1):
+            assert proj_inputs[i].untyped_storage().nbytes() == 0
+        assert proj_inputs[-1].untyped_storage().nbytes() == core_out_bytes
+
+        out.float().sum().backward()
+        torch.cuda.synchronize()
+
+        expected_bytes = (num_layers - 1) * core_out_bytes
+        assert transfers["d2h_bytes"] == expected_bytes
+        assert transfers["h2d_bytes"] == expected_bytes
+
+        torch.testing.assert_close(out, ref_out)
+        for actual, expected in zip([x0.grad, *(w.grad for w in weights)], ref_grads):
+            torch.testing.assert_close(actual, expected)
+    finally:
+        torch.cuda.synchronize()
+        off_interface.reset_instance()
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_cross_group_shared_storage_rejects_inplace_mutation_and_freed_storage(monkeypatch):
+    """In-place mutation or storage reallocation between groups must never reuse stale CPU backups."""
+    from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
+
+    # 1) In-place mutation between G1 and G2 must invalidate the witness so G2 copies fresh bytes.
+    g1 = OffloadTensorGroup("core_attn")
+    g2 = OffloadTensorGroup("attn_proj")
+    chunk = _make_warmup_chunk([g1, g2])
+    chunk._groups_to_offload = [g1, g2]
+    t = torch.full((64, 64), 3.0, device="cuda")
+    tensor_bytes = t.numel() * t.element_size()
+
+    transfers = record_offload_transfers(monkeypatch)
+    g1.push_tensor((1, 0), t)
+    chunk.bulk_offload("core_attn", forced_released_tensors=[])
+    chunk.register_group_output_witness("core_attn", t)
+    assert len(chunk._shared_storage_by_key) == 1
+    torch.cuda.synchronize()
+    # Mutate in-place after G1 offloaded 3.0; G2 must offload 8.0 independently.
+    t.add_(5.0)
+    g2.push_tensor((2, 0), t)
+    chunk.bulk_offload("attn_proj", forced_released_tensors=[t])
+    torch.cuda.synchronize()
+
+    assert transfers["d2h_bytes"] == 2 * tensor_bytes
+    r2 = chunk.tensor_pop((2, 0))
+    r1 = chunk.tensor_pop((1, 0))
+    torch.cuda.synchronize()
+    assert transfers["h2d_bytes"] == 2 * tensor_bytes
+    torch.testing.assert_close(r2, torch.full((64, 64), 8.0, device="cuda"))
+    torch.testing.assert_close(r1, torch.full((64, 64), 3.0, device="cuda"))
+
+    # 2) ABA / freed-storage check: after G1 releases its storage, a new tensor allocated
+    # at the same address must never match G1's shared entry.
+    g1 = OffloadTensorGroup("core_attn")
+    g2 = OffloadTensorGroup("attn_proj")
+    chunk = _make_warmup_chunk([g1, g2])
+    chunk._groups_to_offload = [g1, g2]
+    t1 = torch.full((64, 64), 3.0, device="cuda")
+    g1.push_tensor((1, 0), t1)
+    chunk.bulk_offload("core_attn", forced_released_tensors=[])
+    chunk.register_group_output_witness("core_attn", t1)
+    assert len(chunk._shared_storage_by_key) == 1
+    # Simulate freeing t1's storage and reusing GPU memory for a distinct tensor t2.
+    t1.untyped_storage().resize_(0)
+    del t1
+    t2 = torch.full((64, 64), -7.0, device="cuda")
+    g2.push_tensor((2, 0), t2)
+    chunk.bulk_offload("attn_proj", forced_released_tensors=[])
+    torch.cuda.synchronize()
+    # Both groups must have independent backups that reload their exact distinct values.
+    r2 = chunk.tensor_pop((2, 0))
+    r1 = chunk.tensor_pop((1, 0))
+    torch.cuda.synchronize()
+    torch.testing.assert_close(r2, torch.full((64, 64), -7.0, device="cuda"))
+    torch.testing.assert_close(r1, torch.full((64, 64), 3.0, device="cuda"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required for offloading tests.")
+def test_cross_group_shared_storage_fallback_tensor_pop(monkeypatch):
+    """Direct tensor_pop without bulk_reload_group must still reload a shared entry only once."""
+    from tests.unit_tests.pipeline_parallel.offload_test_utils import record_offload_transfers
+
+    g1 = OffloadTensorGroup("core_attn")
+    g2 = OffloadTensorGroup("attn_proj")
+    chunk = _make_warmup_chunk([g1, g2])
+    chunk._groups_to_offload = [g1, g2]
+
+    base = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    view_g2 = base.view(32, 8, 8)
+    expected_g1 = base.clone()
+    expected_g2 = view_g2.clone()
+
+    transfers = record_offload_transfers(monkeypatch)
+    g1.push_tensor((1, 0), base)
+    chunk.bulk_offload("core_attn", forced_released_tensors=[])
+    chunk.register_group_output_witness("core_attn", base)
+    g2.push_tensor((2, 0), view_g2)
+    chunk.bulk_offload("attn_proj", forced_released_tensors=[base])
+    torch.cuda.synchronize()
+
+    assert base.untyped_storage().nbytes() == 0
+    tensor_bytes = expected_g1.numel() * expected_g1.element_size()
+    assert transfers["d2h_bytes"] == tensor_bytes
+
+    r2 = chunk.tensor_pop((2, 0))
+    r1 = chunk.tensor_pop((1, 0))
+    torch.cuda.synchronize()
+
+    assert transfers["h2d_bytes"] == tensor_bytes
+    assert r2.shape == expected_g2.shape
+    assert r1.shape == expected_g1.shape
+    torch.testing.assert_close(r2, expected_g2)
+    torch.testing.assert_close(r1, expected_g1)
+    assert chunk.cpu_tensor_pool._stats["current_in_use"] == 0
+
+
 def _build_gpt_model(
     *,
     seed: int,
