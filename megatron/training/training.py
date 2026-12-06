@@ -3568,6 +3568,16 @@ def train_step(
         and optimizer.optimizer_state_offload_requires_pre_forward_param_sync()
     )
     delay_master_offload = chunked_state_offload and bool(mxfp8_overlap_optimizers)
+    # Snapshot capture state before forward_backward_func so warmup and capture
+    # iterations still offload masters and clear cross-stream cache segments, while
+    # subsequent steady-state replay iterations keep masters resident (the graph
+    # pool is already permanently resident alongside masters during optimizer.step)
+    # and skip level-1 empty_cache churn.
+    full_iteration_cg_captured = bool(
+        defer_prefetch_after_forward_backward
+        and FullCudaGraphWrapper.cuda_graph.get("training") is not None
+    )
+    offload_master_for_forward = not delay_master_offload and not full_iteration_cg_captured
 
     # OTel: set up per-step sub-span support.
     _otel_step_tracer = None
@@ -3596,7 +3606,7 @@ def train_step(
         # Keep masters resident until any FP8 parameter gather/staging has consumed them.
         if chunked_state_offload and not sync_before_master_offload:
             optimizer.offload_optimizer_state_for_forward(
-                offload_master=not delay_master_offload
+                offload_master=offload_master_for_forward
             )
 
         # Set grad to zero.
@@ -3611,7 +3621,7 @@ def train_step(
             optimizer.ensure_master_weights_for_pre_forward_param_sync()
             optimizer.start_param_sync_for_bucket_group_subset(force_sync=True)
             optimizer.offload_optimizer_state_for_forward(
-                offload_master=not delay_master_offload
+                offload_master=offload_master_for_forward
             )
 
         if has_nvidia_modelopt and getattr(args, "modelopt_enabled", False):
@@ -3674,9 +3684,21 @@ def train_step(
             scheduled_num_microbatches = get_num_microbatches()
             forward_backward_data_iterator = data_iterator
 
-        if delay_master_offload:
+        if delay_master_offload and not full_iteration_cg_captured:
             # Main parameters are staged; their FP32 masters can now leave the GPU.
             optimizer.offload_optimizer_state_for_forward()
+
+        if (
+            defer_prefetch_after_forward_backward
+            and not full_iteration_cg_captured
+            and chunked_state_offload
+            and cfg.train.empty_unused_memory_level >= 1
+        ):
+            # Drain master/state D2H and return stream-0 segments to the driver
+            # before warmup/capture allocates on the separate capture stream.
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            torch.cuda.empty_cache()
 
         # Forward pass.
         if save_activations_in_this_iteration:
@@ -3764,7 +3786,12 @@ def train_step(
         return {}, True, should_checkpoint, should_exit, exit_code, None, None, 0, None, scheduled_num_microbatches
 
     # Empty unused memory.
-    if cfg.train.empty_unused_memory_level >= 1:
+    # Once a full_iteration CUDA graph is captured, replay allocates strictly from
+    # its private graph pool while masters stay resident on the default stream, so
+    # level-1 empty_cache() would only churn cached optimizer segments each step.
+    if cfg.train.empty_unused_memory_level >= 2 or (
+        cfg.train.empty_unused_memory_level >= 1 and not full_iteration_cg_captured
+    ):
         torch.cuda.empty_cache()
 
     if chunked_state_offload and (

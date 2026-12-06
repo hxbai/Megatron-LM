@@ -358,11 +358,14 @@ def test_configure_offload_updates_wrapper_when_defer_flag_changes():
 
 
 @pytest.mark.parametrize("prefetch_after_finalize", [False, True])
-@pytest.mark.parametrize("empty_level", [0, 1])
+@pytest.mark.parametrize("empty_level", [0, 1, 2])
+@pytest.mark.parametrize("captured", [False, True])
 def test_train_step_full_iteration_cg_defers_state_prefetch_outside_fb(
-    monkeypatch, prefetch_after_finalize, empty_level
+    monkeypatch, prefetch_after_finalize, empty_level, captured
 ):
-    """Under full_iteration CUDA graphs, optimizer state prefetch must run outside forward_backward."""
+    """Under full_iteration CUDA graphs, optimizer state prefetch must run outside forward_backward,
+    warmup/capture iterations offload masters and clear cross-stream cache at level >= 1, and
+    captured steady-state replay keeps masters resident while skipping level-1 empty_cache."""
     events = []
 
     class StopAtStep(Exception):
@@ -381,7 +384,9 @@ def test_train_step_full_iteration_cg_defers_state_prefetch_outside_fb(
             optimizer_state_offload_prefetch_after_grad_finalize=prefetch_after_finalize,
         ),
         optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
-        offload_optimizer_state_for_forward=lambda offload_master=True: events.append("offload"),
+        offload_optimizer_state_for_forward=lambda offload_master=True: events.append(
+            ("offload", offload_master)
+        ),
         zero_grad=lambda: events.append("zero-opt"),
         prefetch_optimizer_state_for_gradient_finalization=lambda: events.append("prefetch"),
         step=lambda: (_ for _ in ()).throw(StopAtStep()),
@@ -440,8 +445,14 @@ def test_train_step_full_iteration_cg_defers_state_prefetch_outside_fb(
     )
     monkeypatch.setattr(training, "get_attr_wrapped_model", lambda m, attr: "pg")
     monkeypatch.setattr(training, "_get_samples_seen_in_iteration", lambda *a: 1)
+    monkeypatch.setattr(training.torch.cuda, "synchronize", lambda: events.append("sync"))
+    monkeypatch.setattr(training.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(training.torch.cuda, "empty_cache", lambda: events.append("empty-cache"))
-    monkeypatch.setattr(training.FullCudaGraphWrapper, "cuda_graph", {"training": object()})
+    monkeypatch.setattr(
+        training.FullCudaGraphWrapper,
+        "cuda_graph",
+        {"training": object() if captured else None},
+    )
     model = [
         SimpleNamespace(
             zero_grad_buffer=lambda: events.append("zero-model"),
@@ -460,10 +471,18 @@ def test_train_step_full_iteration_cg_defers_state_prefetch_outside_fb(
             None, iter([]), model, optimizer, None, config, forward_backward, iteration=0
         )
 
+    head = events[: events.index("fb-start")]
+    expected_head = [("offload", not captured), "zero-model", "zero-opt"]
+    if not captured and empty_level >= 1:
+        expected_head.extend(["sync", "empty-cache"])
+    assert head == expected_head
+
     fb_segment = events[events.index("fb-start") : events.index("fb-end") + 1]
     assert fb_segment == ["fb-start", "finalize", "fb-end"]
+
     tail = events[events.index("fb-end") + 1 :]
-    expected_tail = ["empty-cache", "prefetch"] if empty_level >= 1 else ["prefetch"]
+    expect_post_empty_cache = empty_level >= 2 or (empty_level >= 1 and not captured)
+    expected_tail = ["empty-cache", "prefetch"] if expect_post_empty_cache else ["prefetch"]
     assert tail == expected_tail
 
 
