@@ -12,10 +12,21 @@ from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import random as tp_random
 
 
-@pytest.mark.parametrize("graphed", [False, True])
-def test_released_rs_ticket_does_not_overwrite_pending_result(monkeypatch, graphed):
+@pytest.mark.parametrize(
+    ("graphed", "full_iteration"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_released_rs_ticket_does_not_overwrite_pending_result(monkeypatch, graphed, full_iteration):
     cache = gtp.GTPWeightCache()
-    monkeypatch.setattr(cache, "_allocate_buffer", lambda *args, **kwargs: torch.empty(2))
+    alloc_count = 0
+
+    def _alloc(*args, **kwargs):
+        nonlocal alloc_count
+        alloc_count += 1
+        return torch.empty(2)
+
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", full_iteration)
+    monkeypatch.setattr(cache, "_allocate_buffer", _alloc)
     param = SimpleNamespace(
         chain_id=(gtp.GTPChain.GRAPHED if graphed else gtp.GTPChain.UNGRAPHED).value,
         _get_cache_key=lambda *args, **kwargs: ("rs",),
@@ -25,9 +36,16 @@ def test_released_rs_ticket_does_not_overwrite_pending_result(monkeypatch, graph
     first_buffer = cache.get(first)
     first_buffer.fill_(1)
     cache.release(first)
-    if graphed:
+    if graphed and not full_iteration:
         assert cache.get(first) is first_buffer
     pending = cache.get(second)
+    if not graphed or full_iteration:
+        # Eager and full-iteration graphs recycle released RS buffers across tickets.
+        assert pending is first_buffer
+        assert alloc_count == 1
+    else:
+        assert pending is not first_buffer
+        assert alloc_count == 2
     pending.fill_(7)
     cache.get(first).fill_(11)
     torch.testing.assert_close(pending, torch.full((2,), 7.0))

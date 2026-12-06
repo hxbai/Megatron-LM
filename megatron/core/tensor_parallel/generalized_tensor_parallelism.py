@@ -2951,15 +2951,17 @@ class GTPWeightCache:
     def release(self, ticket: int):
         """Release a reusable buffer to the pool while keeping its ticket valid.
 
-        Captured reduce-scatter tickets retain exclusive, stable addresses. Eager RS outputs
+        Local-graph reduce-scatter tickets retain exclusive, stable addresses because
+        independently replayed graphs may overlap. Eager and full-iteration RS outputs
         relinquish ownership when released, so a later get must check out storage again.
         """
         slot = self._slots[ticket]
         if slot.buf is None:
             return
-        # Independently replayed graphs may overlap, so a captured RS output must not be recycled
-        # into another fixed-address ticket.
-        if _chain_is_graphed(slot.chain_id) and slot.reduce_scatter:
+        # Independently replayed local graphs may overlap, so a captured RS output must not be
+        # recycled into another fixed-address ticket. Full-iteration graphs capture the entire
+        # step as one graph with internal stream events, so released RS buffers can be reused.
+        if _chain_is_graphed(slot.chain_id) and not _FULL_ITERATION and slot.reduce_scatter:
             return
         # Use identity check — tensor == tensor returns a multi-element bool tensor
         # which crashes in a boolean context ("Boolean value of Tensor is ambiguous").

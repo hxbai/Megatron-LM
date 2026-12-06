@@ -113,3 +113,118 @@ def test_full_iteration_fp32_accumulation_scratch_lifetime(monkeypatch):
     finally:
         torch.cuda.synchronize()
         wrapper.reset_cuda_graph()
+
+
+@pytest.mark.skipif(not HAVE_GTP, reason="GTP requires TransformerEngine >= 2.19")
+def test_full_iteration_reuses_rs_output_buffers_across_layers(monkeypatch):
+    """Full-iteration CUDA graphs recycle released RS output buffers across layers.
+
+    Unlike per-layer local CUDA graphs, a full-iteration graph captures the entire backward
+    cascade as one graph with internal stream events. Reusing pooled RS output buffers keeps
+    cache size bounded by in-flight depth (<= 2) instead of layer count, with zero allocations
+    during capture and exact gradients on replay.
+    """
+    Utils.initialize_distributed()
+    group = torch.distributed.group.WORLD
+    world_size = group.size()
+    if world_size < 2:
+        pytest.skip("GTP reduce-scatter requires at least two ranks")
+
+    num_layers = 6
+    cache = gtp.GTPWeightCache()
+    orig_allocate = cache._allocate_buffer
+    rs_allocs_total = 0
+    rs_allocs_during_capture = 0
+
+    def counting_allocate(param, dtype, reduce_scatter=False, fwd=True):
+        nonlocal rs_allocs_total, rs_allocs_during_capture
+        if reduce_scatter:
+            rs_allocs_total += 1
+            if torch.cuda.is_current_stream_capturing():
+                rs_allocs_during_capture += 1
+        return orig_allocate(param, dtype, reduce_scatter=reduce_scatter, fwd=fwd)
+
+    monkeypatch.setattr(cache, "_allocate_buffer", counting_allocate)
+    monkeypatch.setattr(gtp, "_GTP_CACHE", cache)
+    monkeypatch.setattr(gtp, "_wgrad_buf_pool", {})
+    monkeypatch.setattr(gtp, "_FULL_ITERATION", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "async_reduction", True)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "reduce_scatter_with_fp32_accumulation", False)
+    monkeypatch.setattr(gtp.GTP_CONFIG, "calculate_per_token_loss", False)
+    monkeypatch.setattr("megatron.core.full_cuda_graph.get_all_rng_states", lambda: {})
+
+    layers = torch.nn.ModuleList(
+        [_make_gtp_linear(128, 32 * world_size, group) for _ in range(num_layers)]
+    )
+    gtp.classify_gtp_chains(layers)
+    weights = [layer.weight for layer in layers]
+    # Wire forward chain (0 -> 1 -> ... -> N-1) so reverse backward cascades drain next_w.
+    for idx in range(num_layers):
+        weights[idx].prev_w = weights[idx - 1] if idx > 0 else None
+        weights[idx].next_w = weights[idx + 1] if idx + 1 < num_layers else None
+        weights[idx].main_grad = torch.zeros(
+            weights[idx].shape, dtype=torch.float32, device="cuda"
+        )
+
+    sources = [
+        torch.empty(weights[idx]._unsharded_shape, dtype=torch.float32, device="cuda")
+        for idx in range(num_layers)
+    ]
+
+    def forward_backward_func(**_):
+        for weight in weights:
+            weight.main_grad.zero_()
+        # Backward walks layers in reverse order; each layer launches async RS then drains next_w.
+        for idx in range(num_layers - 1, -1, -1):
+            weight = weights[idx]
+            buf = weight.get_wgrad_tensor()
+            buf.copy_(sources[idx])
+            weight.wgrad_reduce_scatter(buf, async_op=True)
+            del buf
+        # Drain the last in-flight RS (layer 0) inside the captured graph.
+        weights[0]._wait_reduce_scatter(finalize_grad=True)
+        weights[0]._already_finalized = False
+        gtp.wait_for_gtp_grad_reduction_on_current_stream()
+        return [{"grads": [w.main_grad for w in weights]}]
+
+    wrapper = FullCudaGraphWrapper(forward_backward_func, cuda_graph_warmup_steps=1)
+    wrapper.reset_cuda_graph()
+    kwargs = dict(
+        model=[layers],
+        data_iterator=None,
+        num_microbatches=1,
+        seq_length=1,
+        forward_only=False,
+    )
+    try:
+        # Warmup (iter 0) + capture (iter 1)
+        for init_step in range(2):
+            for idx in range(num_layers):
+                sources[idx].fill_(float(group.rank() + 10 * idx + init_step))
+            wrapper(**kwargs)
+            torch.cuda.synchronize()
+
+        # Pool size must stay bounded by cascade depth (2), not grow to num_layers (6).
+        assert rs_allocs_total <= 2, f"Expected <= 2 pooled RS buffers, got {rs_allocs_total}"
+        assert rs_allocs_during_capture == 0, (
+            f"Expected zero RS allocations during graph capture, got {rs_allocs_during_capture}"
+        )
+
+        # Replay across changing inputs to verify every layer gets its exact distinct gradient.
+        for step in range(5):
+            for idx in range(num_layers):
+                sources[idx].fill_(float(group.rank() + 100 * (idx + 1) + step))
+            result = wrapper(**kwargs)
+            torch.cuda.synchronize()
+            grads = result[0]["grads"]
+            for idx in range(num_layers):
+                expected = (world_size - 1) / 2.0 + 100.0 * (idx + 1) + float(step)
+                torch.testing.assert_close(
+                    grads[idx],
+                    torch.full_like(grads[idx], expected),
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
+    finally:
+        torch.cuda.synchronize()
+        wrapper.reset_cuda_graph()
