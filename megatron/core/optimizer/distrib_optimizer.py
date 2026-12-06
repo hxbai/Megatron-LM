@@ -893,6 +893,10 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             and not config.optimizer_cuda_graph
             and not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
             and not config.optimizer_cpu_offload
+            and not (
+                config.chunked_optimizer_state_offload
+                and config.optimizer_state_offload_fraction > 0.0
+            )
         ):
             self._cudagraphed_grad_copy = FullIterationGradCopy()
 

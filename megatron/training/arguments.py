@@ -448,9 +448,6 @@ def validate_args(args, defaults={}):
                 "state is saved because the background writer can retain tensors backed by "
                 "reusable pinned CPU buffers"
             )
-        assert (
-            args.cuda_graph_impl != 'full_iteration'
-        ), "chunked optimizer state offload does not support full-iteration CUDA graphs"
 
     if getattr(args, 'muon_expert_tp_mode', None) is not None:
         assert args.optimizer in ('muon', 'dist_muon'), "--muon-expert-tp-mode requires Muon"

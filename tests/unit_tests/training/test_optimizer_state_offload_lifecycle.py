@@ -356,3 +356,114 @@ def test_configure_offload_updates_wrapper_when_defer_flag_changes():
     config.finalize_model_grads_func()
     assert events == ["finalize"]
 
+
+@pytest.mark.parametrize("prefetch_after_finalize", [False, True])
+@pytest.mark.parametrize("empty_level", [0, 1])
+def test_train_step_full_iteration_cg_defers_state_prefetch_outside_fb(
+    monkeypatch, prefetch_after_finalize, empty_level
+):
+    """Under full_iteration CUDA graphs, optimizer state prefetch must run outside forward_backward."""
+    events = []
+
+    class StopAtStep(Exception):
+        pass
+
+    config = SimpleNamespace(
+        cuda_graph_impl="full_iteration",
+        finalize_model_grads_func=lambda: events.append("finalize"),
+        barrier_with_L1_time=False,
+        log_max_attention_logit=False,
+    )
+    optimizer = SimpleNamespace(
+        config=SimpleNamespace(
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_fraction=1.0,
+            optimizer_state_offload_prefetch_after_grad_finalize=prefetch_after_finalize,
+        ),
+        optimizer_state_offload_requires_pre_forward_param_sync=lambda: False,
+        offload_optimizer_state_for_forward=lambda offload_master=True: events.append("offload"),
+        zero_grad=lambda: events.append("zero-opt"),
+        prefetch_optimizer_state_for_gradient_finalization=lambda: events.append("prefetch"),
+        step=lambda: (_ for _ in ()).throw(StopAtStep()),
+    )
+
+    monkeypatch.setattr(
+        training,
+        "get_args",
+        lambda: SimpleNamespace(
+            seq_length=8,
+            decoder_seq_length=8,
+            vision_pretraining=False,
+            vision_pretraining_type=None,
+            modelopt_enabled=False,
+        ),
+    )
+    monkeypatch.setattr(
+        training,
+        "get_run_config",
+        lambda: SimpleNamespace(
+            train=SimpleNamespace(micro_batch_size=1, empty_unused_memory_level=empty_level),
+            checkpoint=SimpleNamespace(
+                save_params_interval=None,
+                save_activations_interval=None,
+                save_tokens_per_expert_interval=None,
+                save_wgrads_interval=None,
+                save_dgrads_interval=None,
+            ),
+            model=SimpleNamespace(transformer=SimpleNamespace(qk_clip=False)),
+        ),
+    )
+    monkeypatch.setattr(
+        training,
+        "get_timers",
+        lambda: (lambda *a, **kw: SimpleNamespace(start=lambda **k: None, stop=lambda: None)),
+    )
+    monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
+    monkeypatch.setattr(training, "_otel_sg_enabled", lambda *args: False)
+    monkeypatch.setattr(training, "has_nvidia_modelopt", False)
+    monkeypatch.setattr(
+        training, "_forward_backward_grad_context", lambda args: (nullcontext(), False)
+    )
+    rerun_calls = {"n": 0}
+
+    def should_run(_data):
+        rerun_calls["n"] += 1
+        return rerun_calls["n"] == 1
+
+    monkeypatch.setattr(
+        training,
+        "get_rerun_state_machine",
+        lambda: SimpleNamespace(
+            should_run_forward_backward=should_run,
+            should_checkpoint_and_exit=lambda: (False, False, 0),
+        ),
+    )
+    monkeypatch.setattr(training, "get_attr_wrapped_model", lambda m, attr: "pg")
+    monkeypatch.setattr(training, "_get_samples_seen_in_iteration", lambda *a: 1)
+    monkeypatch.setattr(training.torch.cuda, "empty_cache", lambda: events.append("empty-cache"))
+    monkeypatch.setattr(training.FullCudaGraphWrapper, "cuda_graph", {"training": object()})
+    model = [
+        SimpleNamespace(
+            zero_grad_buffer=lambda: events.append("zero-model"),
+            remove_forward_pre_hook_handles={},
+        )
+    ]
+
+    def forward_backward(**kwargs):
+        events.append("fb-start")
+        config.finalize_model_grads_func()
+        events.append("fb-end")
+        return []
+
+    with pytest.raises(StopAtStep):
+        training.train_step(
+            None, iter([]), model, optimizer, None, config, forward_backward, iteration=0
+        )
+
+    fb_segment = events[events.index("fb-start") : events.index("fb-end") + 1]
+    assert fb_segment == ["fb-start", "finalize", "fb-end"]
+    tail = events[events.index("fb-end") + 1 :]
+    expected_tail = ["empty-cache", "prefetch"] if empty_level >= 1 else ["prefetch"]
+    assert tail == expected_tail
+
+

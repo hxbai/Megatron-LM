@@ -862,9 +862,9 @@ class OptimizerConfig:
         """Validate storage-lifetime constraints shared by CLI and typed training callers."""
         if not self.chunked_optimizer_state_offload or self.optimizer_state_offload_fraction == 0.0:
             return
-        if self.optimizer_cuda_graph or cuda_graph_impl == "full_iteration":
+        if self.optimizer_cuda_graph:
             raise ValueError(
-                "chunked optimizer state offload does not support optimizer or full-iteration CUDA graphs"
+                "chunked optimizer state offload does not support optimizer CUDA graphs"
             )
         if use_megatron_fsdp:
             raise ValueError("chunked optimizer state offload does not support Megatron-FSDP")

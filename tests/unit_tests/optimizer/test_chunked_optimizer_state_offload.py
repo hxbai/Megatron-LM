@@ -803,7 +803,6 @@ def test_direct_step_restores_master_without_finalization_hook():
 @pytest.mark.parametrize(
     "runtime,match",
     [
-        ({"cuda_graph_impl": "full_iteration"}, "full-iteration"),
         ({"use_megatron_fsdp": True}, "Megatron-FSDP"),
         ({"saves_optimizer": True, "ckpt_format": "torch"}, "torch_dist"),
         ({"saves_optimizer": True, "ckpt_format": "torch_dist", "async_save": True}, "async"),
@@ -815,6 +814,16 @@ def test_typed_config_rejects_unsupported_offload_runtime(runtime, match):
         config.validate_state_offload_runtime(**runtime)
     config.optimizer_state_offload_fraction = 0.0
     config.validate_state_offload_runtime(**runtime)
+
+
+def test_typed_config_allows_full_iteration_cuda_graph_and_rejects_optimizer_cuda_graph():
+    config = OptimizerConfig(chunked_optimizer_state_offload=True)
+    config.validate_state_offload_runtime(cuda_graph_impl="full_iteration")
+    opt_cg_config = OptimizerConfig(
+        chunked_optimizer_state_offload=True, optimizer_cuda_graph=True
+    )
+    with pytest.raises(ValueError, match="optimizer CUDA graphs"):
+        opt_cg_config.validate_state_offload_runtime(cuda_graph_impl="full_iteration")
 
 
 def test_standard_chained_optimizer_shares_state_offload_streams():

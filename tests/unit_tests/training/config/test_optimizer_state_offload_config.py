@@ -11,7 +11,8 @@ from megatron.training.config.container import PretrainConfigContainer
 @pytest.mark.parametrize(
     "overrides,error",
     [
-        ({"cuda_graph_impl": "full_iteration"}, "full-iteration CUDA graphs"),
+        ({"cuda_graph_impl": "full_iteration"}, None),
+        ({"optimizer_cuda_graph": True}, "optimizer CUDA graphs"),
         ({"async_save": True}, "async optimizer saves"),
         ({"ckpt_format": "torch"}, "torch_dist optimizer checkpoint"),
         ({"ckpt_convert_format": "torch"}, "torch_dist optimizer checkpoint"),
@@ -24,6 +25,7 @@ from megatron.training.config.container import PretrainConfigContainer
 def test_typed_offload_runtime_policy(overrides, error):
     policy = dict(
         cuda_graph_impl="none",
+        optimizer_cuda_graph=False,
         async_save=False,
         ckpt_format="torch_dist",
         ckpt_convert_format=None,
@@ -37,6 +39,7 @@ def test_typed_offload_runtime_policy(overrides, error):
         optimizer="adam",
         bf16=True,
         use_distributed_optimizer=True,
+        optimizer_cuda_graph=policy["optimizer_cuda_graph"],
         chunked_optimizer_state_offload=True,
         optimizer_state_offload_fraction=policy["fraction"],
     )
