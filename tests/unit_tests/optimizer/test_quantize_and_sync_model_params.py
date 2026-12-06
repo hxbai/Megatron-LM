@@ -16,8 +16,14 @@ buckets for that reason. None of this needs a GPU to pin.
 from types import SimpleNamespace
 
 import pytest
+import torch
 
-from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
+from megatron.core.optimizer import optimizer as optimizer_module
+from megatron.core.optimizer.optimizer import (
+    ChainedOptimizer,
+    Float16OptimizerWithFloat16Params,
+    MegatronOptimizer,
+)
 
 
 class _FakeModelChunk:
@@ -244,3 +250,76 @@ def test_base_optimizer_refresh_is_a_no_op():
         def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None): ...
 
     _Bare().quantize_and_sync_model_params_from_main_params()
+
+
+def test_copy_main_params_to_model_params_via_bf16_chunks_staging_memory(monkeypatch):
+    """_copy_main_params_to_model_params_via_bf16 must bound simultaneous BF16 staging bytes."""
+
+    class _FakeQuantizedParam:
+        def __init__(self, name, gathered=False):
+            self.name = name
+            self.requantized_by_layer_wise_gather = gathered
+
+    p0 = _FakeQuantizedParam("p0")
+    p1 = _FakeQuantizedParam("p1")
+    p_gathered = _FakeQuantizedParam("p_gathered", gathered=True)
+    p2_oversized = _FakeQuantizedParam("p2_oversized")
+    p3 = _FakeQuantizedParam("p3")
+    plain_param = SimpleNamespace(data=torch.zeros(4, dtype=torch.bfloat16))
+
+    m0 = torch.arange(12, dtype=torch.float32)  # 24 B in bf16
+    m1 = torch.arange(16, dtype=torch.float32)  # 32 B in bf16 -> 24+32=56 <= 64 -> same chunk
+    m_gathered = torch.ones(16, dtype=torch.float32)
+    m2_oversized = torch.arange(40, dtype=torch.float32)  # 80 B > 64 -> isolated single-item chunk
+    m3 = torch.arange(8, dtype=torch.float32)  # 16 B -> new chunk after oversized
+    m_plain = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+
+    recorded_chunks = []
+    copied_plain = []
+
+    monkeypatch.setattr(
+        optimizer_module, "is_mxfp8tensor", lambda p: isinstance(p, _FakeQuantizedParam)
+    )
+    monkeypatch.setattr(optimizer_module, "is_blockwise_float8tensor", lambda p: False)
+    monkeypatch.setattr(
+        optimizer_module,
+        "_multi_tensor_copy_this_to_that",
+        lambda this, that, overflow_buf: copied_plain.append((list(this), list(that))),
+    )
+
+    def _fake_requantize(params, values):
+        assert len(params) == len(values)
+        assert all(v.dtype == torch.bfloat16 for v in values)
+        recorded_chunks.append(
+            (
+                [p.name for p in params],
+                [v.clone() for v in values],
+                sum(v.numel() * v.element_size() for v in values),
+            )
+        )
+
+    monkeypatch.setattr(
+        optimizer_module, "requantize_whole_params_from_high_precision", _fake_requantize
+    )
+
+    opt = Float16OptimizerWithFloat16Params.__new__(Float16OptimizerWithFloat16Params)
+    opt._BF16_REQUANTIZE_CHUNK_BYTES = 64
+    opt.float16_groups = [[p0, p1, p_gathered, p2_oversized, p3, plain_param]]
+    opt.fp32_from_float16_groups = [[m0, m1, m_gathered, m2_oversized, m3, m_plain]]
+    opt._dummy_overflow_buf = torch.zeros(1, dtype=torch.int32)
+
+    opt._copy_main_params_to_model_params_via_bf16()
+
+    assert [names for names, _, _ in recorded_chunks] == [["p0", "p1"], ["p2_oversized"], ["p3"]]
+    assert [nbytes for _, _, nbytes in recorded_chunks] == [56, 80, 16]
+    # Verify exact BF16 values match unchunked cast for every ungathered quantized param.
+    got_vals = [v for _, vals, _ in recorded_chunks for v in vals]
+    for got, ref in zip(got_vals, [m0, m1, m2_oversized, m3]):
+        assert torch.equal(got, ref.to(torch.bfloat16))
+    # Verify plain param still went through multi-tensor copy.
+    assert len(copied_plain) == 1
+    assert len(copied_plain[0][0]) == 1 and copied_plain[0][0][0].data_ptr() == m_plain.data_ptr()
+    assert (
+        len(copied_plain[0][1]) == 1
+        and copied_plain[0][1][0].data_ptr() == plain_param.data.data_ptr()
+    )

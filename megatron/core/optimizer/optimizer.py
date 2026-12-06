@@ -1581,6 +1581,11 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
         )
 
+    # Bounded BF16 staging budget when requantizing ungathered FP8/MXFP8 params from FP32 masters
+    # in _copy_main_params_to_model_params_via_bf16 (avoids staging all local expert params at
+    # once, which spikes >11 GiB on large MoE models when expt_dp_size == 1).
+    _BF16_REQUANTIZE_CHUNK_BYTES = 64 * 1024 * 1024
+
     def _copy_main_params_to_model_params_via_bf16(self):
         """Master-to-model copy of a LayerWise child on the compact layout.
 
@@ -1589,13 +1594,12 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         gather overwrites them); a param no rank gathers (a single-rank data-parallel group) gets
         the same Q(bf16(master)) here. Other params are copied as usual.
         """
-        model_data, main_data, quantized_params, values = [], [], [], []
+        model_data, main_data, quantized_pairs = [], [], []
         for model_group, main_group in zip(self.float16_groups, self.fp32_from_float16_groups):
             for model_param, main_param in zip(model_group, main_group):
                 if is_mxfp8tensor(model_param) or is_blockwise_float8tensor(model_param):
                     if not getattr(model_param, 'requantized_by_layer_wise_gather', False):
-                        quantized_params.append(model_param)
-                        values.append(main_param.detach().to(torch.bfloat16))
+                        quantized_pairs.append((model_param, main_param))
                     continue
                 model_data.append(model_param.data)
                 main_data.append(main_param.data)
@@ -1603,8 +1607,22 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
             _multi_tensor_copy_this_to_that(
                 this=main_data, that=model_data, overflow_buf=self._dummy_overflow_buf
             )
-        if quantized_params:
-            requantize_whole_params_from_high_precision(quantized_params, values)
+        if quantized_pairs:
+            chunk_bytes_limit = self._BF16_REQUANTIZE_CHUNK_BYTES
+            chunk_params, chunk_values = [], []
+            chunk_bytes = 0
+            for model_param, main_param in quantized_pairs:
+                bf16_bytes = main_param.numel() * 2
+                if chunk_params and chunk_bytes + bf16_bytes > chunk_bytes_limit:
+                    requantize_whole_params_from_high_precision(chunk_params, chunk_values)
+                    chunk_params.clear()
+                    chunk_values.clear()
+                    chunk_bytes = 0
+                chunk_params.append(model_param)
+                chunk_values.append(main_param.detach().to(torch.bfloat16))
+                chunk_bytes += bf16_bytes
+            if chunk_params:
+                requantize_whole_params_from_high_precision(chunk_params, chunk_values)
 
     def _copy_model_params_to_main_params(self, state_dict=None):
         self.ensure_master_weights_for_param_sync()
