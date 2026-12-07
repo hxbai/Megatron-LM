@@ -1,0 +1,318 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# DeepSeek-V4 Pro HybridModel — GB300 MXFP8 THD 64K (256 GPUs, PP1 + GTP16 + EGTP4 + CP8 + EP64)
+# Measured on 64x4 GB300 (--segment=16): median 27,643.4 ms (859.1 TFLOP/s/GPU, steps 6-30;
+# steps 11-30 median 27,518.2 ms / 863.0 TFLOP/s/GPU; best 27,231.6 ms / 872.1 TFLOP/s/GPU;
+# mean steps 6-30 27,934.4 ms / 850.6 TFLOP/s/GPU with 0 spikes >30s; peak allocated 200.20 GiB /
+# total device memory used 274.55 GiB; host MaxRSS 259.7 GB / AveRSS 228.5 GB; 0 NaN / 0 skipped).
+DEPENDENCIES:
+  pytorch_base_image: nvcr.io/nvidia/pytorch:26.09-py3
+  dockerfile: |
+    # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+    # Build with an ARM64 builder for GB200/GB300.
+    FROM nvcr.io/nvidia/pytorch:26.09-py3 AS base
+
+    ENV SHELL=/bin/bash
+
+    RUN bash -ex <<"EOF"
+        rm -rf /opt/megatron-lm
+        apt-get update
+        apt-get install -y --no-install-recommends \
+            sudo gdb bash-builtins git curl gettext libfabric-dev
+        apt-get clean
+        rm -rf /var/lib/apt/lists/*
+    EOF
+
+    # Python deps (preserve NGC NumPy 2.x)
+    RUN unset PIP_CONSTRAINT && pip install --no-cache-dir \
+        numpy==2.1.0 debugpy dm-tree torch_tb_profiler einops wandb \
+        sentencepiece tokenizers transformers==4.57.1 torchvision ftfy modelcards datasets tqdm pydantic omegaconf \
+        tiktoken nltk wrapt pytest pytest_asyncio pytest-cov pytest_mock pytest-random-order \
+        'nvidia-resiliency-ext>=0.6.0'
+
+    # NCCL 2.32.3 + NCCL4Py + CuTe DSL 4.8.1
+    ARG NCCL_DEB_VERSION=2.32.3-1+cuda13.4
+    RUN wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb \
+            -O /tmp/cuda-keyring.deb && \
+        dpkg -i /tmp/cuda-keyring.deb && \
+        rm /tmp/cuda-keyring.deb && \
+        apt-get update && \
+        apt-get install -y --no-install-recommends \
+            libnccl2=${NCCL_DEB_VERSION} \
+            libnccl-dev=${NCCL_DEB_VERSION} && \
+        rm -rf /var/lib/apt/lists/*
+
+    ENV NCCL_HOME=/opt/nccl
+    RUN mkdir -p ${NCCL_HOME} && \
+        ln -sT /usr/lib/aarch64-linux-gnu ${NCCL_HOME}/lib && \
+        ln -sT /usr/include ${NCCL_HOME}/include && \
+        test -s ${NCCL_HOME}/lib/libnccl_device.bc
+
+    RUN unset PIP_CONSTRAINT && \
+        python -m pip install --no-cache-dir \
+            nccl4py==0.6.0 \
+            'nvidia-cutlass-dsl[cu13]==4.8.1' \
+            'cuda-bindings>=13,<14'
+
+    # TransformerEngine 45a6d7cf + PR #3160 (strided batched GEMM for DSv4 grouped output projection)
+    WORKDIR /opt/
+    RUN pip install --no-cache-dir \
+            nvidia-mathdx==25.1.1 \
+            nvidia-cudnn-frontend==1.26.0 && \
+        unset PIP_CONSTRAINT && \
+        git clone https://github.com/NVIDIA/TransformerEngine.git /opt/TransformerEngine && \
+        cd /opt/TransformerEngine && \
+        git checkout 45a6d7cf5f98693a39483d60b9ecb562d63b4b35 && \
+        git fetch origin pull/3160/head && \
+        git -c user.name=builder -c user.email=builder@localhost cherry-pick --no-commit FETCH_HEAD && \
+        sed -i 's/round_up_to_multiple(/DIVUP_TO_MULTIPLE(/g' transformer_engine/common/swizzle/swizzle.cu && \
+        git submodule update --init --recursive && \
+        NVTE_CUDA_ARCHS="100a;103a" NVTE_BUILD_THREADS_PER_JOB=8 NVTE_FRAMEWORK=pytorch \
+        pip install --no-build-isolation --no-cache-dir .
+
+    # HybridEP (DeepEP hybrid-ep branch)
+    WORKDIR /home/
+    RUN git clone --branch hybrid-ep https://github.com/deepseek-ai/DeepEP.git && \
+        cd DeepEP && git checkout 14101b031306442258dbb273024cc69a0162e49d && \
+        TORCH_CUDA_ARCH_LIST="10.0;10.3" pip install --no-build-isolation --no-cache-dir .
+
+    # Fast Hadamard Transform (DSA indexer)
+    WORKDIR /home/
+    RUN git clone https://github.com/Dao-AILab/fast-hadamard-transform.git && \
+        cd fast-hadamard-transform && git checkout e7706faf8d1c3b9f241e36860640ad1dac644ede && \
+        TORCH_CUDA_ARCH_LIST="10.0;10.3" pip install --no-build-isolation --no-cache-dir .
+
+    # Emerging-Optimizers (Muon)
+    WORKDIR /home/
+    RUN git clone https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git && \
+        cd Emerging-Optimizers && git checkout 6ea4840300b7a0baea01ae45e04c7cba71f8e665 && \
+        pip install --no-build-isolation --no-cache-dir .
+
+    # FlashMLA (DSA kernels)
+    WORKDIR /opt/
+    RUN git clone --branch nv_dev https://github.com/deepseek-ai/FlashMLA.git && \
+        cd FlashMLA && git checkout b7643bd54521f563b839b98289b5cd048c062ba2 && \
+        FLASH_MLA_DISABLE_SM90=1 \
+        NVCC_THREADS=16 \
+        CFLAGS="-I/usr/local/cuda/include/cccl" \
+        CXXFLAGS="-I/usr/local/cuda/include/cccl" \
+        pip install --no-build-isolation --no-cache-dir .
+
+    # cuDNN Frontend (CSA compressor fused kernels)
+    WORKDIR /opt/
+    RUN pip install --no-cache-dir apache-tvm-ffi 'pybind11[global]' nanobind && \
+        git clone --branch develop https://github.com/NVIDIA/cudnn-frontend.git && \
+        cd cudnn-frontend && git checkout 98ff541b2aac13d94d17ec851c336381cd0060f7 && \
+        CXXFLAGS=-Wno-error=unused-parameter pip install --force-reinstall --no-deps --no-build-isolation --no-cache-dir .
+
+    RUN rm -rf /root/.cache /tmp/*
+    WORKDIR /workspace/Megatron-LM
+ENTRY:
+  script: pretrain_hybrid.py
+ENV_VARS:
+  CUDA_GRAPHS_USE_NODE_PRIORITY: '1'
+  TORCH_NCCL_AVOID_RECORD_STREAMS: '0'
+  NVTE_ALLOW_NONDETERMINISTIC_ALGO: '1'
+  PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True,graph_capture_record_stream_reuse:True
+  NCCL_NVLS_ENABLE: '1'
+  NCCL_GRAPH_REGISTER: '0'
+  # Disable Inductor's 32-worker fork SubprocPool to avoid multi-rank IPC deadlocks
+  # and save ~8 GB/rank average host RSS.
+  TORCHINDUCTOR_COMPILE_THREADS: '1'
+  NVTE_FUSED_ATTN: '1'
+  NVTE_NORM_FWD_USE_CUDNN: '1'
+  NVTE_NORM_BWD_USE_CUDNN: '1'
+  PYTHONWARNINGS: ignore
+  NCCL_DEBUG: VERSION
+  NVTE_CUTEDSL_FUSED_GROUPED_MLP: '1'
+  NVTE_CPU_OFFLOAD_V1: '1'
+  NUM_OF_TOKENS_PER_CHUNK_COMBINE_API: '128'
+  NUM_OF_STAGES_DISPATCH_API: '10'
+  NUM_OF_IN_FLIGHT_S2G_DISPATCH_API: '8'
+ARGS:
+  tokenizer_type: HuggingFaceTokenizer
+  tokenizer_model: unsloth/DeepSeek-V3
+  hidden_size: 7168
+  num_attention_heads: 128
+  kv_channels: 512
+  max_position_embeddings: 65536
+  normalization: RMSNorm
+  norm_epsilon: 1e-6
+  swiglu: true
+  disable_bias_linear: true
+  untie_embeddings_and_output_weights: true
+  position_embedding_type: rope
+  rotary_base: 10000
+  make_vocab_size_divisible_by: 3232
+  vocab_size: 129280
+  multi_latent_attention: true
+  q_lora_rank: 1536
+  qk_pos_emb_head_dim: 64
+  v_head_dim: 512
+  rotary_scaling_factor: 4
+  mscale: 1.0
+  mscale_all_dim: 1.0
+  qk_layernorm: true
+  output_projection_groups: 16
+  output_projection_lora_rank: 1024
+  original_max_position_embeddings: 65536
+  experimental_attention_variant: dsv4_hybrid
+  csa_window_size: 128
+  csa_compress_ratios: '([128,128,4]+[128,4]*29+[0])'
+  csa_compress_rotary_base: 40000
+  dsa_indexer_n_heads: 64
+  dsa_indexer_head_dim: 128
+  dsa_indexer_topk: 1024
+  dsa_indexer_loss_coeff: 1e-2
+  dsa_indexer_use_sparse_loss: true
+  dsa_kernel_backend: cudnn
+  dsa_indexer_precision: mxfp8
+  num_experts: 384
+  moe_num_hash_layers: 3
+  moe_ffn_hidden_size: 3072
+  moe_shared_expert_intermediate_size: 3072
+  moe_router_load_balancing_type: seq_aux_loss
+  moe_router_topk: 6
+  moe_aux_loss_coeff: 1e-4
+  moe_router_topk_scaling_factor: 2.5
+  moe_router_score_function: sqrtsoftplus
+  moe_router_enable_expert_bias: true
+  moe_router_bias_update_rate: 1e-3
+  activation_func_clamp_value: 10.0
+  enable_mhc_connections: true
+  mhc_num_residual_streams: 4
+  mhc_sinkhorn_iterations: 20
+  use_fused_mhc: true
+  mtp_num_layers: 1
+  mtp_loss_scaling_factor: 0.1
+  attention_dropout: 0.0
+  hidden_dropout: 0.0
+  hybrid_layer_pattern: HEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECEHECE/WE
+  spec:
+  - megatron.core.models.hybrid.hybrid_layer_specs
+  - hybrid_dsv4_stack_spec
+  # Parallelism: PP1 + GTP16 + EGTP4 + EP64 with 8 sequence shards folded into GTP16 (runtime CP=8).
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 1
+  expert_model_parallel_size: 64
+  context_parallel_size: 1
+  expert_tensor_parallel_size: 1
+  tensor_parallel_num_weight_shards: 16
+  expert_tensor_parallel_num_weight_shards: 4
+  tensor_parallel_num_sequence_shards: 8
+  gtp_remat_nccl_ub: true
+  high_priority_stream_groups:
+  - ep
+  - gtp_remat
+  - expt_gtp_remat
+  use_distributed_optimizer: true
+  sequence_parallel: true
+  overlap_grad_reduce: true
+  no_align_grad_reduce: true
+  overlap_param_gather: true
+  moe_token_dispatcher_type: flex
+  moe_flex_dispatcher_backend: hybridep
+  moe_hybridep_pad_uneven_dispatch_inputs: true
+  moe_flex_dispatcher_num_sms: 32
+  moe_grouped_gemm: true
+  moe_permute_fusion: true
+  moe_router_fusion: true
+  moe_router_dtype: fp32
+  moe_router_force_load_balancing: true
+  moe_router_padding_for_quantization: true
+  moe_hybridep_routing_map_mode: bool
+  use_transformer_engine_op_fuser: true
+  moe_use_grouped_tensor: true
+  moe_mlp_glu_interleave_size: 32
+  moe_expert_rank_capacity_factor: 1.15
+  recompute_granularity: selective
+  recompute_modules:
+  - mla_up_proj
+  - mhc
+  mhc_recompute_layer_num: 4
+  fine_grained_activation_offloading: true
+  offload_modules:
+  - core_attn
+  - attn_proj
+  - fused_group_mlp
+  fine_grained_offloading_max_inflight_offloads: 1
+  fine_grained_offloading_buffer_size_gib: 136
+  min_offloaded_tensor_size: 1048576
+  activation_offload_fraction: 0.82
+  cuda_graph_impl: full_iteration
+  te_rng_tracker: true
+  cuda_graph_warmup_steps: 3
+  use_mcore_models: true
+  use_flash_attn: true
+  transformer_impl: transformer_engine
+  micro_batch_size: 1
+  global_batch_size: 256
+  seq_length: 65536
+  train_iters: 30
+  exit_duration_in_mins: 220
+  no_save_optim: true
+  no_check_for_nan_in_loss_and_grad: true
+  cross_entropy_loss_fusion: true
+  cross_entropy_fusion_impl: native
+  no_create_attention_mask_in_dataloader: true
+  num_workers: 0
+  num_dataset_builder_threads: 1
+  manual_gc: true
+  manual_gc_interval: 10
+  empty_unused_memory_level: 1
+  use_varlen_dataset: true
+  mock_data: true
+  varlen_mock_dataset_config_json: '{"mode":"distribution","type":"lognormal","format":"thd","min_seq_len":65536,"max_seq_len":65536,"mean_seq_len":65536,"lognormal_sigma":1.1}'
+  sequence_packing_scheduler: dp_balanced
+  calculate_per_token_loss: true
+  pad_packed_seq_alignment: max
+  max_seqlen_per_dp_cp_rank: 8192
+  cuda_graph_thd_max_packed_sequences: 8
+  attention_cp_layout: contiguous
+  linear_cp_layout: contiguous
+  lr: 0.0002
+  min_lr: 2.0e-05
+  lr_warmup_init: 2.0e-05
+  lr_decay_style: cosine
+  lr_decay_iters: 50
+  lr_warmup_iters: 0
+  weight_decay: 0.1
+  clip_grad: 1.0
+  optimizer: muon
+  muon_momentum: 0.95
+  muon_coefficient_type: deepseekv4
+  muon_num_ns_steps: 10
+  second_order_optimizer_grad_collective: all-reduce
+  muon_tp_mode: auto
+  muon_expert_tp_mode: layer_sharded
+  muon_ns_batch_size: 8
+  muon_ns_gather_ahead: 1
+  optimizer_state_offload_prefetch_after_grad_finalize: true
+  chunked_optimizer_state_offload: true
+  optimizer_state_offload_fraction: 1.0
+  optimizer_state_offload_chunk_size_mb: 512
+  bf16: true
+  fp8_recipe: mxfp8
+  fp8_format: e4m3
+  fp8_param_gather: true
+  init_method_std: 0.02
+  eval_iters: 0
+  eval_interval: 200
+  finetune: false
+  no_load_optim: true
+  no_load_rng: true
+  auto_detect_ckpt_format: true
+  load: ${LOAD_PATH}
+  save_interval: 500
+  dist_ckpt_strictness: log_all
+  log_throughput: true
+  log_interval: 1
+  logging_level: 20
+  timing_log_level: 0
+  log_timers_to_tensorboard: true
+  log_memory_to_tensorboard: true
+  log_validation_ppl_to_tensorboard: true
+  log_memory_interval: 1
+  log_device_memory_used: true
+  tensorboard_dir: ${OUTPUT_PATH}/tensorboard
+  wandb_exp_name: DeepSeek-V4-Pro-Hybrid-GB300-MXFP8-THD-TP1PP1EP64CP8-GTP16-EGTP4-FullCG-GBS256SEQLEN65536
+  enable_experimental: true
