@@ -208,10 +208,6 @@ def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
             'does not support hybrid Muon TP modes',
         ),
         (
-            {'use_layer_wise_distributed_optimizer': True},
-            'Adam optimizer state offload does not support',
-        ),
-        (
             {'optimizer': 'muon', 'bf16': True, 'use_distributed_optimizer': False},
             'requires LayerWiseDistributedOptimizer',
         ),
@@ -1819,3 +1815,14 @@ def test_optimizer_owned_masters_ride_with_their_state_chunk():
                 assert torch.equal(value.cpu(), expected.cpu()), key
 
     del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+def test_adam_layerwise_offload_rejected_by_optimizer_resolution():
+    """The general optimizer resolver rejects Adam before offload-specific validation."""
+    with pytest.raises(ValueError, match="use_layer_wise_distributed_optimizer is not supported"):
+        OptimizerConfig(
+            optimizer='adam',
+            use_distributed_optimizer=True,
+            use_layer_wise_distributed_optimizer=True,
+            chunked_optimizer_state_offload=True,
+        ).validate()
