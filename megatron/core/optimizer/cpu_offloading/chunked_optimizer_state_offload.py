@@ -47,6 +47,47 @@ def _align_staging_offset(offset: int) -> int:
     return -(-offset // _STAGING_ALIGNMENT_BYTES) * _STAGING_ALIGNMENT_BYTES
 
 
+class _PinnedHostArena:
+    """Carve aligned tensors from power-of-two pinned blocks.
+
+    Only the current block is retained here. Views keep older blocks alive through their
+    storage, so replacing checkpoint state can release blocks once their last view dies.
+    Oversized requests get a dedicated block without consuming the current block's tail.
+    """
+
+    def __init__(
+        self,
+        block_bytes: int = 1 << 30,
+        block_allocator: Callable[[int], torch.Tensor] | None = None,
+    ) -> None:
+        if block_bytes < 256 or block_bytes & (block_bytes - 1):
+            raise ValueError("block_bytes must be a power of two and at least 256")
+        self.block_bytes = block_bytes
+        self._block_allocator = block_allocator or self._allocate_pinned_block
+        self._block: torch.Tensor | None = None
+        self._offset = 0
+
+    @staticmethod
+    def _allocate_pinned_block(nbytes: int) -> torch.Tensor:
+        return torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+
+    def allocate(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+        """Return an exact-size tensor with a 256-byte-aligned storage offset."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        if nbytes == 0:
+            return torch.empty(tuple(shape), dtype=dtype, device="cpu")
+        padded_bytes = _align_staging_offset(nbytes)
+        if padded_bytes > self.block_bytes:
+            block = self._block_allocator(1 << (padded_bytes - 1).bit_length())
+            return block[:nbytes].view(dtype).view(tuple(shape))
+        if self._block is None or self._offset + padded_bytes > self.block_bytes:
+            self._block = self._block_allocator(self.block_bytes)
+            self._offset = 0
+        start = self._offset
+        self._offset += padded_bytes
+        return self._block[start : start + nbytes].view(dtype).view(tuple(shape))
+
+
 @dataclasses.dataclass
 class _StatePrefetch:
     """Prefetch token whose existence also records a scheduled no-copy chunk."""
@@ -217,6 +258,11 @@ class ChunkedOptimizerStateOffloader:
             param for param in self._params if id(param) not in self._selected_param_ids
         )
         self._chunks = self._build_chunks(self._selected_params)
+        # Avoid reserving a 1 GiB tail for small managers. The estimate only sizes host
+        # blocks; parameter selection and the GPU staging-window plan stay unchanged.
+        selected_bytes = sum(self._estimated_bundle_bytes(p) for p in self._selected_params)
+        block_bytes = min(1 << 30, 1 << (max(256, selected_bytes) - 1).bit_length())
+        self._pinned_arena = _PinnedHostArena(block_bytes)
 
         # CPU canonical tensor state, an optimizer-owned ``state['master_param']`` included.
         self._cpu_state: Dict[torch.Tensor, Dict[str, torch.Tensor]] = collections.defaultdict(dict)
@@ -384,8 +430,9 @@ class ChunkedOptimizerStateOffloader:
         self._d2h_stream = d2h_stream
         self._h2d_stream = h2d_stream
 
-    @staticmethod
-    def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    def _new_cpu_buffer(self, tensor: torch.Tensor) -> torch.Tensor:
+        if tensor.layout == torch.strided:
+            return self._pinned_arena.allocate(tensor.size(), tensor.dtype)
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )
