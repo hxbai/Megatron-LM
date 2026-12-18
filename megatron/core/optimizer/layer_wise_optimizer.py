@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import logging
 import math
@@ -570,23 +570,10 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         Returns:
             Dict mapping ``id(param)`` -> ``(g_home, t_home)``.
         """
-        from megatron.core.optimizer.layer_sharded_muon import ParamSharding
+        from megatron.core.optimizer.layer_sharded_muon import assign_ns_homes_lpt
 
-        num_bins = gtp_remat_size * tp_size
-        candidates = [
-            (spec.ns_cost, p)
-            for p, spec in zip(params, specs)
-            if spec.sharding is not ParamSharding.REPLICATED
-        ]
-        candidates.sort(key=lambda c: -c[0])  # stable: equal costs keep param order
-        bin_cost = [0] * num_bins
-        assignment = {}
-        for cost, p in candidates:
-            min_bin = min(range(num_bins), key=lambda b: bin_cost[b])
-            # Bin b -> (g_home, t_home) = (b // tp_size, b % tp_size).
-            assignment[id(p)] = (min_bin // tp_size, min_bin % tp_size)
-            bin_cost[min_bin] += cost
-        return assignment
+        by_index = assign_ns_homes_lpt(specs, gtp_remat_size, tp_size)
+        return {id(params[index]): home for index, home in by_index.items()}
 
     @staticmethod
     def compute_full_param_layout(
@@ -909,7 +896,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                     'LayerShardedMuon: no NS homes to assign (single-rank domains or '
                     'replicated params only); step() runs local Newton-Schulz.',
                 )
-            inner.set_group_process_groups(group_axes)
+            inner.set_group_process_groups(
+                group_axes, marker_process_groups={False: dense_axes, True: expert_axes}
+            )
+            inner.set_rebalance_homes_per_call(
+                getattr(opt, '_optimizer_state_offloader', None) is not None
+            )
             inner.set_param_ns_homes(assignment)
 
     @staticmethod
@@ -934,8 +926,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 )
 
     def _enable_chunked_optimizer_state_offload(self, optimizers) -> None:
-        """Offload the state and masters of the (at most one) non-empty Muon child."""
+        """Enable a single compatible Muon child with group-partitioned offload."""
         from .emerging_optimizers import TensorParallelMuon
+        from .layer_sharded_muon import LayerShardedMuon
 
         if self.param_layout != 'compact':
             raise ValueError(
@@ -950,8 +943,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             # full-size momentum. Reject subclasses such as AdaptiveMuon rather than silently
             # underestimating their tensor-state window.
             raw_optimizer = optimizer.optimizer
-            assert type(raw_optimizer) is TensorParallelMuon, (
+            assert type(raw_optimizer) in (TensorParallelMuon, LayerShardedMuon), (
                 "LayerWise chunked optimizer state offload supports exactly TensorParallelMuon "
+                "and LayerShardedMuon "
                 f"with one fp32 full-size momentum tensor; got {type(raw_optimizer).__name__}."
             )
             # Whole-parameter sharding can leave this rank with an optimizer object but no
@@ -962,7 +956,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             offload_children.append((optimizer, master_params))
         assert len(offload_children) <= 1, (
             "LayerWise chunked optimizer state offload assumes at most one non-empty "
-            f"TensorParallelMuon child; got {len(offload_children)}"
+            f"Muon child; got {len(offload_children)}"
         )
         # The whole-param FP8 gather reads the owners' fp32 masters. With parameter-gather
         # overlap it runs in the next forward, so the training loop forces it at the iteration
@@ -982,7 +976,9 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         )
         for optimizer, master_params in offload_children:
             optimizer.enable_chunked_optimizer_state_offload(
-                master_params=master_params, state_dtypes=(torch.float32,)
+                master_params=master_params,
+                state_dtypes=(torch.float32,),
+                partition_by_param_group=True,
             )
             offloader = optimizer._optimizer_state_offloader
             optimizer.set_optimizer_state_offload_deferred_lifecycle(

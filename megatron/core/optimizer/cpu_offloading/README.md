@@ -119,3 +119,16 @@ The chunk size therefore bounds the tensor-state portion of optimizer initializa
 updates, and the offloader's own load conversions. It does not bound the full selected master
 window or all temporary memory internal to a distributed checkpoint strategy. The legacy torch
 checkpoint path can reconstruct the full state on CUDA and is not supported.
+
+
+### Layer-sharded Muon offload
+
+BF16 compact-layout offload accepts exactly TensorParallelMuon and LayerShardedMuon, with
+one FP32 momentum per parameter. This stage still permits only one non-empty Muon child;
+hybrid dense/expert modes remain rejected.
+
+Collective optimizers select the offload fraction and plan chunks independently per parameter
+group. Stable dense/expert markers preserve communication domains after subset repacking.
+Layer-sharded Newton-Schulz homes are LPT-balanced per call; metadata-only plans are cached
+by parameter identities and domain. The existing full MCore-owned master restore window,
+shared GPU staging pool and checkpoint/precision/graph/FSDP restrictions are preserved.

@@ -180,21 +180,10 @@ def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
                 'bf16': True,
                 'use_layer_wise_distributed_optimizer': True,
                 'layer_wise_param_layout': 'compact',
-                'muon_tp_mode': 'layer_sharded',
-                'muon_split_qkv': False,
-            },
-            'does not support.*layer_sharded',
-        ),
-        (
-            {
-                'optimizer': 'muon',
-                'bf16': True,
-                'use_layer_wise_distributed_optimizer': True,
-                'layer_wise_param_layout': 'compact',
                 'muon_tp_mode': 'duplicated',
                 'muon_expert_tp_mode': 'layer_sharded',
             },
-            'does not support.*layer_sharded',
+            'does not support hybrid Muon TP modes',
         ),
         (
             {
@@ -1826,3 +1815,43 @@ def test_adam_layerwise_offload_rejected_by_optimizer_resolution():
             use_layer_wise_distributed_optimizer=True,
             chunked_optimizer_state_offload=True,
         ).validate()
+
+
+@pytest.mark.parametrize("fraction,expected", [(0.5, [[0, 1]]), (1.0, [[0, 1], [2, 3]])])
+def test_group_partition_keeps_expert_chunks_identical_across_peers(fraction, expected):
+    """Different dense prefixes must not affect collective sizes on the expert group."""
+    for num_dense in (1, 4):
+        dense = [torch.nn.Parameter(torch.zeros(4)) for _ in range(num_dense)]
+        expert = [torch.nn.Parameter(torch.zeros(4)) for _ in range(4)]
+        opt = torch.optim.SGD([{"params": dense}, {"params": expert}], lr=0.1)
+        manager = ChunkedOptimizerStateOffloader(
+            opt,
+            [],
+            32,
+            fraction,
+            (torch.float32,),
+            partition_by_param_group=True,
+            d2h_stream=object(),
+            h2d_stream=object(),
+        )
+        indices = {id(p): i for i, p in enumerate(expert)}
+        expert_chunks = []
+        for chunk in manager.chunks:
+            ids = [indices[id(p)] for p in chunk.params if id(p) in indices]
+            if ids:
+                assert len(ids) == len(chunk.params)
+                expert_chunks.append(ids)
+        assert expert_chunks == expected
+
+
+def test_muon_offload_accepts_layer_sharded_mode():
+    """Supported collective Muon children retain the compact BF16 offload contract."""
+    OptimizerConfig(
+        optimizer='muon',
+        bf16=True,
+        use_distributed_optimizer=True,
+        layer_wise_param_layout='compact',
+        muon_tp_mode='layer_sharded',
+        muon_split_qkv=False,
+        chunked_optimizer_state_offload=True,
+    ).validate()
