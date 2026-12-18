@@ -175,28 +175,6 @@ def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
             'requires the compact LayerWise layout',
         ),
         (
-            {
-                'optimizer': 'muon',
-                'bf16': True,
-                'use_layer_wise_distributed_optimizer': True,
-                'layer_wise_param_layout': 'compact',
-                'muon_tp_mode': 'duplicated',
-                'muon_expert_tp_mode': 'layer_sharded',
-            },
-            'does not support hybrid Muon TP modes',
-        ),
-        (
-            {
-                'optimizer': 'muon',
-                'bf16': True,
-                'use_layer_wise_distributed_optimizer': True,
-                'layer_wise_param_layout': 'compact',
-                'muon_tp_mode': 'duplicated',
-                'muon_expert_tp_mode': 'distributed',
-            },
-            'does not support hybrid Muon TP modes',
-        ),
-        (
             {'optimizer': 'muon', 'bf16': True, 'use_distributed_optimizer': False},
             'requires LayerWiseDistributedOptimizer',
         ),
@@ -1844,14 +1822,19 @@ def test_group_partition_keeps_expert_chunks_identical_across_peers(fraction, ex
         assert expert_chunks == expected
 
 
-def test_muon_offload_accepts_layer_sharded_mode():
+@pytest.mark.parametrize(
+    'dense_mode,expert_mode',
+    [('layer_sharded', None), ('duplicated', 'layer_sharded'), ('duplicated', 'distributed')],
+)
+def test_muon_offload_accepts_layer_sharded_and_hybrid_modes(dense_mode, expert_mode):
     """Supported collective Muon children retain the compact BF16 offload contract."""
     OptimizerConfig(
         optimizer='muon',
         bf16=True,
         use_distributed_optimizer=True,
         layer_wise_param_layout='compact',
-        muon_tp_mode='layer_sharded',
+        muon_tp_mode=dense_mode,
+        muon_expert_tp_mode=expert_mode,
         muon_split_qkv=False,
         chunked_optimizer_state_offload=True,
     ).validate()

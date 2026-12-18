@@ -840,10 +840,6 @@ class OptimizerConfig:
                     "Muon optimizer state offload requires the compact LayerWise layout "
                     "(--layer-wise-param-layout compact)"
                 )
-                assert not muon_modes_are_hybrid(self), (
-                    "Muon chunked optimizer state offload does not support hybrid Muon TP modes "
-                    "(separate dense and expert Muon optimizers)"
-                )
             else:
                 assert not self.use_layer_wise_distributed_optimizer, (
                     "Adam optimizer state offload does not support " "LayerWiseDistributedOptimizer"

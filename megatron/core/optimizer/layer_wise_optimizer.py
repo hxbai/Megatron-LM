@@ -926,7 +926,7 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 )
 
     def _enable_chunked_optimizer_state_offload(self, optimizers) -> None:
-        """Enable a single compatible Muon child with group-partitioned offload."""
+        """Enable compatible Muon children while preserving the chain's shared staging pool."""
         from .emerging_optimizers import TensorParallelMuon
         from .layer_sharded_muon import LayerShardedMuon
 
@@ -954,10 +954,6 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 continue
             master_params = [p for group in optimizer.fp32_from_float16_groups for p in group]
             offload_children.append((optimizer, master_params))
-        assert len(offload_children) <= 1, (
-            "LayerWise chunked optimizer state offload assumes at most one non-empty "
-            f"Muon child; got {len(offload_children)}"
-        )
         # The whole-param FP8 gather reads the owners' fp32 masters. With parameter-gather
         # overlap it runs in the next forward, so the training loop forces it at the iteration
         # boundary, before the masters move to the CPU.
@@ -1008,8 +1004,8 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
         return self._managed_optimizer_state_offload_indices
 
     def prefetch_optimizer_state_for_gradient_finalization(self) -> None:
-        """Prefetch all masters and, unless an outer chain deferred it to the step, the managed
-        Muon child's first state chunk."""
+        """Prefetch all masters and, unless an outer chain deferred it to the step, the first
+        managed Muon child's first state chunk."""
         self.prefetch_optimizer_master_weights_for_step()
         if self._defer_optimizer_state_prefetch_to_step:
             return
@@ -1018,10 +1014,12 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
             self.chained_optimizers[managed_indices[0]].prefetch_optimizer_state_for_step()
 
     def _before_child_step(self, optimizer_idx: int) -> None:
-        """Ensure the managed Muon child's state is prefetched before the child steps."""
+        """Stage each managed Muon child immediately before its update."""
         managed_indices = self._managed_optimizer_state_offload_child_indices()
         if managed_indices and optimizer_idx == 0:
             self.chained_optimizers[managed_indices[0]].prefetch_optimizer_state_for_step()
+        elif optimizer_idx in managed_indices[1:]:
+            self.chained_optimizers[optimizer_idx].prefetch_optimizer_state_for_step()
 
     @staticmethod
     def _resolve_param_layout(config, ddp_config, full_param_layouts) -> str:
