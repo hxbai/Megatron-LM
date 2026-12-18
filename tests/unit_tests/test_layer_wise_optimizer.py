@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
 from contextlib import nullcontext
@@ -189,32 +189,35 @@ def test_layerwise_fraction_zero_skips_offload_specific_child_inspection(monkeyp
     LayerWiseDistributedOptimizer._before_child_step(optimizer, 0)
 
 
-def test_layerwise_offload_rejects_multiple_nonempty_muon_children():
-    """The supported LayerWise offload schema has at most one local Muon child."""
-
+def test_layerwise_offload_initializes_each_muon_child_once():
+    """Hybrid children each get one group-partitioned manager, without reinitializing siblings."""
     from megatron.core.optimizer.emerging_optimizers import TensorParallelMuon
+    from megatron.core.optimizer.layer_sharded_muon import LayerShardedMuon
 
-    class FakeWrappedOptimizer:
-        def __init__(self, optimizer):
-            self.optimizer = optimizer
+    calls = []
+
+    class Wrapped:
+        def __init__(self, kind):
+            self.optimizer = object.__new__(kind)
+            self.optimizer.param_groups = [{'params': [object()]}]
             self.fp32_from_float16_groups = [[]]
-            self._optimizer_state_offloader = None
 
-    wrapped_optimizers = []
-    for _ in range(2):
-        raw_optimizer = object.__new__(TensorParallelMuon)
-        raw_optimizer.param_groups = [{"params": [object()]}]
-        wrapped_optimizers.append(FakeWrappedOptimizer(raw_optimizer))
+        def enable_chunked_optimizer_state_offload(self, **kwargs):
+            calls.append(self)
+            assert kwargs['partition_by_param_group']
+            self._optimizer_state_offloader = SimpleNamespace(selected_params=(object(),))
 
-    # Offload is only supported on the compact layout.
-    optimizer = LayerWiseDistributedOptimizer.__new__(LayerWiseDistributedOptimizer)
-    optimizer.param_layout = "compact"
+        def set_optimizer_state_offload_deferred_lifecycle(self, **kwargs):
+            assert kwargs['state_prefetch_to_step']
+
+    children = [Wrapped(TensorParallelMuon), Wrapped(LayerShardedMuon)]
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.param_layout = 'compact'
     optimizer.dp_cp_params_list = []
     optimizer.expt_dp_params_list = []
     optimizer.overlap_param_gather = False
-
-    with pytest.raises(AssertionError, match="at most one non-empty TensorParallelMuon child"):
-        optimizer._enable_chunked_optimizer_state_offload(wrapped_optimizers)
+    optimizer._enable_chunked_optimizer_state_offload(children)
+    assert calls == children
 
 
 def test_layerwise_offload_rejects_padded_param_layout(monkeypatch):
@@ -321,6 +324,8 @@ def test_ddp_start_param_sync_skips_pinned_layerwise_buckets_and_selective_reset
     )
     dispatched = []
     ddp = SimpleNamespace(
+        overlap_param_gather_with_optimizer_step=False,
+        param_gather_bucket_groups=lambda force_sync=False: [pinned_layerwise, distopt_group],
         bucket_groups=[pinned_layerwise, distopt_group],
         expert_parallel_bucket_groups=[],
         _start_bucket_group_param_sync=lambda group, force_sync=False: dispatched.append(
@@ -1446,3 +1451,52 @@ class TestSingleRankDenseGroup:
             torch.distributed.all_gather_object(owners, owned, group=expt_dp)
             assert sum(owners) == 1, "Each expert matrix must have exactly one owner"
         _assert_trains_like_reference(model, optimizer, steps=2)
+
+
+def test_hybrid_offload_prefetch_waits_for_each_child_step():
+    calls = []
+
+    class Child:
+        def __init__(self, name):
+            self.name = name
+
+        def prefetch_optimizer_master_weights_for_step(self):
+            calls.append((self.name, 'masters'))
+
+        def prefetch_optimizer_state_for_step(self):
+            calls.append((self.name, 'state'))
+
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.config = SimpleNamespace(
+        chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0
+    )
+    optimizer.chained_optimizers = [Child('dense'), Child('expert')]
+    optimizer._managed_optimizer_state_offload_indices = (0, 1)
+    optimizer.prefetch_optimizer_state_for_gradient_finalization()
+    assert calls == [('dense', 'masters'), ('expert', 'masters'), ('dense', 'state')]
+    calls.clear()
+    optimizer._before_child_step(0)
+    assert calls == [('dense', 'state')]
+    calls.clear()
+    optimizer._before_child_step(1)
+    assert calls == [('expert', 'state')]
+
+
+def test_hybrid_offload_respects_outer_chain_deferral():
+    """A later nested LayerWise chain must not allocate a state window before its step."""
+    calls = []
+    child = SimpleNamespace(
+        prefetch_optimizer_master_weights_for_step=lambda: calls.append('master'),
+        prefetch_optimizer_state_for_step=lambda: calls.append('state'),
+    )
+    optimizer = object.__new__(LayerWiseDistributedOptimizer)
+    optimizer.config = SimpleNamespace(
+        chunked_optimizer_state_offload=True, optimizer_state_offload_fraction=1.0
+    )
+    optimizer.chained_optimizers = [child]
+    optimizer._managed_optimizer_state_offload_indices = (0,)
+    optimizer._defer_optimizer_state_prefetch_to_step = True
+    optimizer.prefetch_optimizer_state_for_gradient_finalization()
+    assert calls == ['master']
+    optimizer._before_child_step(0)
+    assert calls == ['master', 'state']
