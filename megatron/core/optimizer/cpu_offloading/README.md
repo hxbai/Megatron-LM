@@ -119,3 +119,12 @@ The chunk size therefore bounds the tensor-state portion of optimizer initializa
 updates, and the offloader's own load conversions. It does not bound the full selected master
 window or all temporary memory internal to a distributed checkpoint strategy. The legacy torch
 checkpoint path can reconstruct the full state on CUDA and is not supported.
+
+Pinned host storage uses exact-size, 256-byte-aligned views of power-of-two blocks instead of
+one pinned allocation per tensor. This reduces host allocator rounding overhead for irregular
+parameter sizes; it does not reduce the logical optimizer state size or change the GPU staging
+bound. Each manager uses blocks of at most 1 GiB, reduced to a power of two covering its estimated
+selected payload for small managers. Only its current block is retained by the arena; older blocks
+are owned by their live tensor views and can be released when checkpoint state is replaced.
+Oversized tensors use a dedicated power-of-two block. A partially used current block and allocator
+caching can still retain host memory. Checkpoint tensors retain their original shapes and dtypes.
