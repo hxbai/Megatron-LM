@@ -22,6 +22,8 @@ from megatron.core.optimizer import (
 from megatron.core.optimizer.cpu_offloading.chunked_optimizer_state_offload import (
     ChunkedOptimizerStateOffloader,
     OptimizerStateChunk,
+    _choose_pinned_block_size,
+    _PinnedHostArena,
 )
 from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import is_te_min_version
@@ -206,10 +208,6 @@ def test_precision_aware_init_state_fn_gates_param_remainders_on_bf16(
                 'muon_expert_tp_mode': 'distributed',
             },
             'does not support hybrid Muon TP modes',
-        ),
-        (
-            {'use_layer_wise_distributed_optimizer': True},
-            'Adam optimizer state offload does not support',
         ),
         (
             {'optimizer': 'muon', 'bf16': True, 'use_distributed_optimizer': False},
@@ -1341,6 +1339,13 @@ def test_partial_load_moves_resident_tensor_state_back_to_cuda():
         optimizer.state[resident_param]["moment"], torch.full_like(resident_param, 2.0)
     )
 
+    manager.prefetch_for_step()
+    torch.cuda.synchronize()
+    assert optimizer.state[selected_param]["moment"].is_cuda
+    torch.testing.assert_close(
+        optimizer.state[selected_param]["moment"], torch.ones_like(selected_param)
+    )
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 def test_byte_planning_uses_state_dtypes_and_prioritizes_master_bundles():
@@ -1819,3 +1824,218 @@ def test_optimizer_owned_masters_ride_with_their_state_chunk():
                 assert torch.equal(value.cpu(), expected.cpu()), key
 
     del model_offload, optimizer_offload, model_reference, optimizer_reference
+
+
+@pytest.mark.parametrize(
+    'sizes,expected',
+    [
+        ((), 256),
+        ((3 << 20, 3 << 20, 2 << 20), 8 << 20),
+        ((16 << 20,) * 18, 32 << 20),
+        ((84 << 20,) * 72, 1 << 30),
+    ],
+)
+def test_pinned_block_sizing_balances_tail_waste_and_allocation_count(sizes, expected):
+    assert _choose_pinned_block_size(sizes) == expected
+
+
+@pytest.mark.parametrize('block_bytes', [128, 768])
+def test_pinned_arena_rejects_invalid_block_size(block_bytes):
+    with pytest.raises(ValueError, match='power of two'):
+        _PinnedHostArena(block_bytes)
+
+
+@pytest.fixture
+def host_arena():
+    allocations = []
+
+    def allocate(nbytes):
+        allocations.append(nbytes)
+        return torch.empty(nbytes, dtype=torch.uint8)
+
+    return _PinnedHostArena(1024, allocate), allocations
+
+
+def test_pinned_arena_packs_mixed_dtypes_without_aliasing(host_arena):
+    arena, allocations = host_arena
+    tensors = [
+        arena.allocate((3, 7), dtype) for dtype in (torch.float32, torch.bfloat16, torch.int16)
+    ]
+    for index, tensor in enumerate(tensors):
+        tensor.fill_(index + 1)
+        assert tensor.storage_offset() * tensor.element_size() % 256 == 0
+    assert allocations == [1024]
+    assert len({t.untyped_storage().data_ptr() for t in tensors}) == 1
+    for index, tensor in enumerate(tensors):
+        assert torch.equal(tensor, torch.full_like(tensor, index + 1))
+
+
+def test_pinned_arena_oversized_request_preserves_current_tail(host_arena):
+    arena, allocations = host_arena
+    first = arena.allocate((16,), torch.float32)
+    large = arena.allocate((300,), torch.float32)
+    last = arena.allocate((16,), torch.float32)
+    assert first.untyped_storage().data_ptr() == last.untyped_storage().data_ptr()
+    assert large.untyped_storage().data_ptr() != first.untyped_storage().data_ptr()
+    assert arena.allocate((0, 3), torch.bfloat16).shape == (0, 3)
+    assert allocations == [1024, 2048]
+
+
+def test_pinned_arena_releases_old_blocks_after_last_view(host_arena):
+    import weakref
+
+    arena, _ = host_arena
+    first = arena.allocate((256,), torch.float32)
+    storage = first.untyped_storage()
+    storage_ref = weakref.ref(storage)
+    second = arena.allocate((256,), torch.float32)
+    assert arena._block.untyped_storage().data_ptr() == second.untyped_storage().data_ptr()
+    first.fill_(7)
+    assert torch.equal(first, torch.full_like(first, 7))
+    del storage, first
+    assert storage_ref() is None
+
+
+def _arena_offloader(optimizer, masters, chunk_bytes):
+    dtypes = (torch.float32,) * (2 if isinstance(optimizer, torch.optim.Adam) else 1)
+    return ChunkedOptimizerStateOffloader(
+        optimizer, masters, chunk_bytes, offload_fraction=1.0, state_dtypes=dtypes
+    )
+
+
+def _pinned_block_sizes(tensors):
+    """Count each pinned storage once, even when several views share it."""
+    assert all(t.is_pinned() and t.data_ptr() % 256 == 0 for t in tensors)
+    storages = [t.untyped_storage() for t in tensors]
+    return {s.data_ptr(): s.nbytes() for s in storages}.values()
+
+
+def _step_with_grad(optimizer, params, grad):
+    for param in params:
+        param.grad = torch.full_like(param, grad)
+    optimizer.step()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+def test_pinned_arena_packs_optimizer_owned_masters_with_their_moments():
+    """Grouping the masters last in the estimate would reserve 64 MiB for this layout."""
+    mib = 1 << 20
+    params = [nn.Parameter(torch.ones(n * mib // 4, device="cuda")) for n in (1, 1, 11)]
+    optimizer = torch.optim.Adam(params)
+    optimizer.master_weights = True
+    for param in params:
+        for key in ("exp_avg", "exp_avg_sq", "master_param"):
+            optimizer.state[param][key] = torch.ones_like(param)
+    manager = _arena_offloader(optimizer, [], chunk_bytes=0)
+    manager.synchronize_for_checkpoint()
+    buffers = [v for state in optimizer.state.values() for v in state.values()]
+    assert len(buffers) == 9
+    assert sum(_pinned_block_sizes(buffers)) <= 54 * mib
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
+@pytest.mark.parametrize("lazy,expected_kib", [(True, 114), (False, 112)])
+def test_pinned_arena_follows_first_transfer_order(lazy, expected_kib):
+    """A state-first estimate wastes a 16 KiB block when masters move before lazy moments."""
+    params = [nn.Parameter(torch.ones(n * 256, device="cuda")) for n in (2, 4, 12, 14)]
+    optimizer = torch.optim.Adam(params)
+    if not lazy:
+        _step_with_grad(optimizer, params, 1.0)
+        optimizer.zero_grad(set_to_none=True)
+
+    manager = _arena_offloader(optimizer, params, chunk_bytes=32 << 10)
+    manager.offload_for_forward()
+    manager.prefetch_for_step()
+    _step_with_grad(manager, params, 1.0)
+    manager.synchronize_for_checkpoint()
+
+    buffers = [p.data for p in params]
+    buffers.extend(optimizer.state[p][key] for p in params for key in ("exp_avg", "exp_avg_sq"))
+    assert sum(_pinned_block_sizes(buffers)) <= expected_kib * 1024
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Requires CUDA')
+@pytest.mark.usefixtures('model_parallel_context')
+@pytest.mark.parametrize(
+    'optimizer_name,num_params,expected_blocks', [('sgd', 3, 3), ('adam', 3, 9), ('adam', 4, 3)]
+)
+def test_pinned_arena_distributed_checkpoint_resume(
+    tmp_path_dist_ckpt, optimizer_name, num_params, expected_blocks
+):
+    """Round-trip packed masters/moments through torch_dist and match the next update."""
+    from megatron.core.dist_checkpointing import ShardedTensor, load, save
+    from tests.unit_tests.dist_checkpointing import TempNamedDir
+
+    rank = torch.distributed.get_rank()
+    world = torch.distributed.get_world_size()
+    params = [
+        nn.Parameter(torch.arange(67, device='cuda', dtype=torch.float32) / 100 + rank)
+        for _ in range(num_params)
+    ]
+    if optimizer_name == "adam":
+        optimizer = torch.optim.Adam(params, lr=0.01)
+    else:
+        optimizer = torch.optim.SGD(params, lr=0.01, momentum=0.9)
+    _step_with_grad(optimizer, params, 0.5)
+    manager = _arena_offloader(optimizer, params, chunk_bytes=2048)
+    manager.synchronize_for_checkpoint()
+
+    def checkpoint_tensors():
+        result = {}
+        for index, param in enumerate(params):
+            result[f'param_{index}'] = param.data
+            for key, value in optimizer.state[param].items():
+                if isinstance(value, torch.Tensor) and value.shape == param.shape:
+                    result[f'{index}_{key}'] = value
+        return result
+
+    def sharded(tensors):
+        return {
+            key: ShardedTensor.from_rank_offsets(key, value, (0, rank, world))
+            for key, value in tensors.items()
+        }
+
+    def update():
+        manager.prefetch_for_step()
+        _step_with_grad(manager, params, 0.25)
+        manager.synchronize_for_checkpoint()
+
+    buffers = checkpoint_tensors()
+    # Each 268-byte tensor takes a 512-byte slot. Nine slots pack best in separate blocks.
+    blocks = _pinned_block_sizes(buffers.values())
+    assert len(blocks) == expected_blocks
+    assert sum(blocks) == 512 * len(buffers)
+    before = {key: value.clone() for key, value in buffers.items()}
+    # Snapshot Adam counters without cloning the pinned buffers used for restore.
+    saved_metadata = optimizer.state_dict()
+    for index, state in saved_metadata["state"].items():
+        if "step" in state:
+            saved_metadata["state"][index] = dict(state, step=state["step"].clone())
+    with TempNamedDir(tmp_path_dist_ckpt / f'arena_{optimizer_name}', sync=True) as ckpt_dir:
+        save(sharded(buffers), ckpt_dir)
+        # Make an uninterrupted reference update, then restore exactly the saved state.
+        update()
+        buffers = checkpoint_tensors()
+        expected = {key: value.clone() for key, value in buffers.items()}
+        for value in buffers.values():
+            value.zero_()
+        restored = load(sharded(buffers), ckpt_dir)
+        for key, value in restored.items():
+            buffers[key].copy_(value)
+            assert torch.equal(value, before[key])
+        manager.load_state_dict_without_device_cast(saved_metadata)
+        assert all(t.is_pinned() for t in checkpoint_tensors().values())
+        update()
+        for key, value in checkpoint_tensors().items():
+            assert torch.equal(value, expected[key]), key
+
+
+def test_adam_layerwise_offload_rejected_by_optimizer_resolution():
+    """The general optimizer resolver rejects Adam before offload-specific validation."""
+    with pytest.raises(ValueError, match="use_layer_wise_distributed_optimizer is not supported"):
+        OptimizerConfig(
+            optimizer='adam',
+            use_distributed_optimizer=True,
+            use_layer_wise_distributed_optimizer=True,
+            chunked_optimizer_state_offload=True,
+        ).validate()

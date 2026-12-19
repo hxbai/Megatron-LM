@@ -47,6 +47,73 @@ def _align_staging_offset(offset: int) -> int:
     return -(-offset // _STAGING_ALIGNMENT_BYTES) * _STAGING_ALIGNMENT_BYTES
 
 
+def _choose_pinned_block_size(request_sizes: Sequence[int]) -> int:
+    """Minimize estimated block bytes, then allocation count, for canonical host buffers.
+
+    A block covering the entire payload can waste almost half its capacity. Compare
+    power-of-two block sizes instead, accounting for alignment and dedicated large requests.
+    The estimate affects allocation only; existing views still own their storage lifetime.
+    """
+    sizes = [_align_staging_offset(size) for size in request_sizes if size]
+    min_shift = _STAGING_ALIGNMENT_BYTES.bit_length() - 1
+    max_shift = min(30, (max(_STAGING_ALIGNMENT_BYTES, sum(sizes)) - 1).bit_length())
+
+    def cost(block_bytes: int) -> tuple[int, int, int]:
+        reserved = allocations = remaining = 0
+        for size in sizes:
+            if size > block_bytes:
+                reserved += 1 << (size - 1).bit_length()
+                allocations += 1
+            else:
+                if size > remaining:
+                    reserved += block_bytes
+                    allocations += 1
+                    remaining = block_bytes
+                remaining -= size
+        return reserved, allocations, block_bytes
+
+    return min((1 << shift for shift in range(min_shift, max_shift + 1)), key=cost)
+
+
+class _PinnedHostArena:
+    """Carve aligned tensors from power-of-two pinned blocks.
+
+    Only the current block is retained here. Views keep older blocks alive through their
+    storage, so replacing checkpoint state can release blocks once their last view dies.
+    Oversized requests get a dedicated block without consuming the current block's tail.
+    """
+
+    def __init__(
+        self, block_bytes: int, block_allocator: Callable[[int], torch.Tensor] | None = None
+    ) -> None:
+        if block_bytes < _STAGING_ALIGNMENT_BYTES or block_bytes & (block_bytes - 1):
+            raise ValueError("block_bytes must be a power of two and at least 256")
+        self.block_bytes = block_bytes
+        self._block_allocator = block_allocator or self._allocate_pinned_block
+        self._block: torch.Tensor | None = None
+        self._offset = 0
+
+    @staticmethod
+    def _allocate_pinned_block(nbytes: int) -> torch.Tensor:
+        return torch.empty(nbytes, dtype=torch.uint8, device="cpu", pin_memory=True)
+
+    def allocate(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
+        """Return an exact-size tensor with a 256-byte-aligned storage offset."""
+        nbytes = math.prod(shape) * dtype.itemsize
+        if nbytes == 0:
+            return torch.empty(tuple(shape), dtype=dtype, device="cpu")
+        padded_bytes = _align_staging_offset(nbytes)
+        if padded_bytes > self.block_bytes:
+            block = self._block_allocator(1 << (padded_bytes - 1).bit_length())
+            return block[:nbytes].view(dtype).view(tuple(shape))
+        if self._block is None or self._offset + padded_bytes > self.block_bytes:
+            self._block = self._block_allocator(self.block_bytes)
+            self._offset = 0
+        start = self._offset
+        self._offset += padded_bytes
+        return self._block[start : start + nbytes].view(dtype).view(tuple(shape))
+
+
 @dataclasses.dataclass
 class _StatePrefetch:
     """Prefetch token whose existence also records a scheduled no-copy chunk."""
@@ -225,6 +292,8 @@ class ChunkedOptimizerStateOffloader:
         # that invariant after lazy init.
         self._cpu_master: Dict[torch.Tensor, torch.Tensor] = {}
 
+        self._pinned_arena: _PinnedHostArena | None = None
+
         self._d2h_stream = d2h_stream if d2h_stream is not None else torch.cuda.Stream()
         self._h2d_stream = h2d_stream if h2d_stream is not None else torch.cuda.Stream()
         self._master_h2d_event: torch.cuda.Event | None = None
@@ -384,8 +453,29 @@ class ChunkedOptimizerStateOffloader:
         self._d2h_stream = d2h_stream
         self._h2d_stream = h2d_stream
 
-    @staticmethod
-    def _new_cpu_buffer(tensor: torch.Tensor) -> torch.Tensor:
+    def _make_pinned_arena(self, masters_first: bool) -> _PinnedHostArena:
+        """Estimate transfer order once the first allocation reveals which pass runs first."""
+        state_sizes: list[int] = []
+        master_sizes: list[int] = []
+        for param in self._selected_params:
+            numel = param.numel()
+            state_sizes.extend(numel * dtype.itemsize for dtype in self.state_dtypes)
+            # Optimizer-owned masters travel with the state of their parameter.
+            master_dtype = self._optimizer_owned_master_dtypes.get(id(param))
+            if master_dtype is not None:
+                state_sizes.append(numel * master_dtype.itemsize)
+            if id(param) in self._explicit_master_param_ids:
+                master_sizes.append(numel * param.element_size())
+
+        sizes = master_sizes + state_sizes if masters_first else state_sizes + master_sizes
+        return _PinnedHostArena(_choose_pinned_block_size(sizes))
+
+    def _new_cpu_buffer(self, tensor: torch.Tensor, *, is_master: bool = False) -> torch.Tensor:
+        if tensor.layout == torch.strided:
+            if self._pinned_arena is None:
+                # MCore masters can precede the moments of a lazily initialized optimizer.
+                self._pinned_arena = self._make_pinned_arena(masters_first=is_master)
+            return self._pinned_arena.allocate(tensor.size(), tensor.dtype)
         return torch.empty(
             tensor.size(), dtype=tensor.dtype, layout=tensor.layout, device="cpu", pin_memory=True
         )
@@ -402,7 +492,7 @@ class ChunkedOptimizerStateOffloader:
     def _cpu_buffer_for_master(self, param: torch.Tensor, tensor: torch.Tensor) -> torch.Tensor:
         current = self._cpu_master.get(param)
         if current is None or current.shape != tensor.shape or current.dtype != tensor.dtype:
-            current = self._new_cpu_buffer(tensor)
+            current = self._new_cpu_buffer(tensor, is_master=True)
             self._cpu_master[param] = current
         return current
 
@@ -743,7 +833,7 @@ class ChunkedOptimizerStateOffloader:
         self._order_h2d_after_source_streams()
         with torch.cuda.stream(self._h2d_stream):
             for param, cpu_tensor, gpu_tensor in gpu_transfers:
-                gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
+                gpu_tensor.copy_(cpu_tensor, non_blocking=True)
                 gpu_tensor.record_stream(self._h2d_stream)
                 param.data = gpu_tensor
                 self._cpu_master[param] = cpu_tensor
@@ -829,7 +919,7 @@ class ChunkedOptimizerStateOffloader:
         self._order_h2d_after_source_streams()
         with torch.cuda.stream(self._h2d_stream):
             for param, key, cpu_tensor, gpu_tensor in staging_views:
-                gpu_tensor.copy_(cpu_tensor, non_blocking=cpu_tensor.is_pinned())
+                gpu_tensor.copy_(cpu_tensor, non_blocking=True)
                 gpu_tensor.record_stream(self._h2d_stream)
                 self.optimizer.state[param][key] = gpu_tensor
             event = torch.cuda.Event()
