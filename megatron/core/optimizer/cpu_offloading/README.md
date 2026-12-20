@@ -61,8 +61,8 @@ chunks that mix FP32 and BF16 state or masters reuse it rather than adding to th
 of managers, such as dense and expert `DistributedOptimizer` children or the outer split Muon +
 Adam chain, steps them one after another: only the first child restores its first chunk ahead of
 the update, and each later child restores its own when its step begins.
-LayerWise has at most one non-empty Muon child, so its internal state manager uses the same
-two-slot bound and counts as the first child of the outer chain.
+LayerWise supports separate dense and expert Muon children. It restores the required
+masters together and honors prefetch deferral from the outer optimizer chain.
 
 A chain shares one pair of staging windows across its managers and keeps it alive while the
 children step, so each child hands its windows to the next one instead of freeing them. Freeing
@@ -78,8 +78,7 @@ does not block the host at the forward boundary.
 
 Every `ChainedOptimizer` recursively shares one copy-stream pair and one two-slot staging pool
 across its LayerWise and sibling `DistributedOptimizer` managers, including ordinary Adam
-dense/expert chains. LayerWise starts its single managed child's first state chunk during gradient
-finalization, then pipelines that child's later chunks with optimizer compute. A host synchronization is used only for synchronous
+dense/expert chains. A host synchronization is used only for synchronous
 distributed-checkpoint access and one-time lazy state initialization.
 
 Selected master bindings and supported full-size state bindings become CPU tensors as soon as their
@@ -119,3 +118,17 @@ The chunk size therefore bounds the tensor-state portion of optimizer initializa
 updates, and the offloader's own load conversions. It does not bound the full selected master
 window or all temporary memory internal to a distributed checkpoint strategy. The legacy torch
 checkpoint path can reconstruct the full state on CUDA and is not supported.
+
+### Layer-sharded Muon offload
+
+Muon selects atomic state and master-weight bundles independently per parameter group.
+The selected bytes can exceed the requested fraction by less than one bundle per group.
+For example, at 50% offload, groups of one and seven equal-size parameters select one
+and four parameters respectively. Even with a zero chunk target, separate groups retain
+their own boundaries. Peers in each communication domain must agree on group membership
+and parameter order.
+
+Repacked groups retain their dense or expert communication domain. Layer-sharded Muon
+balances Newton-Schulz work within each chunk and caches the routing metadata by ordered
+parameter identities and process groups. If some gradients are missing, the active subset
+uses a temporary plan.

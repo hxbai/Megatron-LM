@@ -263,8 +263,6 @@ class _GroupExchangePlan:
     routed list that stage 1 delivers to this rank (``stage1_routed_indices``).
     """
 
-    param_ids: tuple[int, ...]
-    specs: list[ParamShardSpec]  # per i
     replicated: list[int]  # i: whole on every rank, local NS
     routed: list[int]  # i: goes through the exchanges
     ns_homes: list[tuple[int, int]]  # per n: (g_home, t_home)
@@ -276,6 +274,31 @@ class _GroupExchangePlan:
     # a2a routing metadata per stage ("s1f", "s1b", ("s2f", pd), ("s2b", pd)), filled by
     # the route_* helpers on the first step.
     route_plans: dict = dataclasses.field(default_factory=dict)
+
+
+def assign_ns_homes_lpt(
+    specs: list[ParamShardSpec], gtp_remat_size: int, tp_size: int
+) -> dict[int, tuple[int, int]]:
+    """Assign Newton-Schulz homes by longest processing time first.
+
+    Place each sharded matrix on the least loaded rank, breaking ties in parameter
+    and rank order so peers agree without communication. Replicated matrices run
+    locally on every rank. The result maps spec indices to (GTP, TP) coordinates.
+    """
+    num_bins = gtp_remat_size * tp_size
+    candidates = [
+        (spec.ns_cost, i)
+        for i, spec in enumerate(specs)
+        if spec.sharding is not ParamSharding.REPLICATED
+    ]
+    candidates.sort(key=lambda c: -c[0])  # stable: equal costs keep param order
+    bin_cost = [0] * num_bins
+    assignment: dict[int, tuple[int, int]] = {}
+    for cost, i in candidates:
+        min_bin = min(range(num_bins), key=lambda b: bin_cost[b])
+        assignment[i] = divmod(min_bin, tp_size)
+        bin_cost[min_bin] += cost
+    return assignment
 
 
 class LayerShardedMuon(TensorParallelMuon):
@@ -461,14 +484,11 @@ class LayerShardedMuon(TensorParallelMuon):
         # param_group index -> (gtp_remat_group, tp_group), overriding the constructor
         # defaults. Set via set_group_process_groups().
         self._group_process_groups: dict[int, tuple] = {}
-        # Per-group exchange plan (param specs, homes, a2a routing metadata): a pure
-        # function of the group's params, their sharding attributes and the domain sizes,
-        # all static across steps; only the tensor packing is per-step. Keyed by the
-        # grad-filtered param identities so the wired path (persistent grad buffers,
-        # always fully populated) hits every step, while direct-API callers that drop a
-        # grad on some step safely trigger a rebuild. Metadata only, never buffers:
-        # persistent exchange buffers would raise steady-state memory between steps.
-        self._plans: dict[int, _GroupExchangePlan] = {}
+        # A repacked chunk retains group markers but can change group indices.
+        self._marker_process_groups: dict[bool, tuple] = {}
+        self._rebalance_homes_per_call = False
+        # Cache routing metadata only. Keeping exchange buffers would raise GPU residency.
+        self._plans: dict[tuple, _GroupExchangePlan] = {}
 
     def set_param_ns_homes(self, param_ns_homes: dict[int, tuple[int, int]]) -> None:
         """Set the NS home for each param (by id).
@@ -485,7 +505,11 @@ class LayerShardedMuon(TensorParallelMuon):
         self._warned_missing_homes = False
         self._plans.clear()
 
-    def set_group_process_groups(self, group_process_groups: dict[int, tuple]) -> None:
+    def set_group_process_groups(
+        self,
+        group_process_groups: dict[int, tuple],
+        marker_process_groups: dict[bool, tuple] | None = None,
+    ) -> None:
         """Override the (GTP, TP) process groups per param group.
 
         Different param groups can be sharded over different domains — e.g. under
@@ -497,10 +521,34 @@ class LayerShardedMuon(TensorParallelMuon):
             group_process_groups: Maps the index of a ``self.param_groups`` entry to
                 ``(gtp_remat_group, tp_group)``. Either entry may be None (treated as
                 size 1 / not available).
+            marker_process_groups: Maps the ``is_expert_parallel`` marker of a param
+                group (False = dense, True = expert) to ``(gtp_remat_group, tp_group)``.
+                When given, a group that carries the marker resolves its domain through
+                it, so the resolution survives the chunked optimizer-state offload
+                re-packing ``param_groups`` into per-chunk subsets (whose positions do not
+                match the wired indices). Groups without the marker use the index mapping.
         """
         self._group_process_groups = group_process_groups
+        self._marker_process_groups = dict(marker_process_groups or {})
         self._warned_shared_domain = False
         self._plans.clear()
+
+    def set_rebalance_homes_per_call(self, enabled: bool) -> None:
+        """Rebalance each chunk independently when a step sees only part of the domain."""
+        if enabled != self._rebalance_homes_per_call:
+            self._plans.clear()
+        self._rebalance_homes_per_call = bool(enabled)
+
+    def _group_axes(self, group_index: int, group: dict) -> tuple:
+        """The ``(gtp_remat_group, tp_group)`` domain of one param group.
+
+        Marker first (robust to re-packed subsets), then the wired index mapping, then
+        the constructor defaults.
+        """
+        marker = group.get('is_expert_parallel')
+        if marker in self._marker_process_groups:
+            return self._marker_process_groups[marker]
+        return self._group_process_groups.get(group_index, (self.gtp_remat_group, self.tp_group))
 
     def _apply_update(self, p: torch.Tensor, update: torch.Tensor, lr: float) -> None:
         """Apply one weight update through the base-class hook points.
@@ -586,8 +634,8 @@ class LayerShardedMuon(TensorParallelMuon):
         if not torch.cuda.is_available():
             return None
         domain_keys = []
-        for group_index in range(len(self.param_groups)):
-            pgs = self._group_process_groups.get(group_index, (self.gtp_remat_group, self.tp_group))
+        for group_index, group in enumerate(self.param_groups):
+            pgs = self._group_axes(group_index, group)
             domain_keys.append((id(pgs[0]), id(pgs[1])))
         if len(set(domain_keys)) != len(domain_keys):
             if not self._warned_shared_domain:
@@ -649,18 +697,15 @@ class LayerShardedMuon(TensorParallelMuon):
                 default_stream.wait_stream(s)
 
     def _plan_for(
-        self, group_index: int, params: list[torch.Tensor], gtp_remat_group, tp_group
+        self, params: list[torch.Tensor], gtp_remat_group, tp_group
     ) -> _GroupExchangePlan:
-        """The cached exchange plan for this group's grad-bearing params.
-
-        Rebuilt only when the param set changes (a direct-API caller dropping a grad);
-        the wired path hits the cache every step.
-        """
+        """Reuse routing metadata for a complete group or chunk in the same domain."""
         param_ids = tuple(id(p) for p in params)
-        plan = self._plans.get(group_index)
-        if plan is None or plan.param_ids != param_ids:
+        key = (param_ids, id(gtp_remat_group), id(tp_group))
+        plan = self._plans.get(key)
+        if plan is None:
             plan = self._build_plan(params, gtp_remat_group, tp_group)
-            self._plans[group_index] = plan
+            self._plans[key] = plan
         return plan
 
     def _build_plan(
@@ -673,22 +718,26 @@ class LayerShardedMuon(TensorParallelMuon):
         replicated = [i for i, s in enumerate(specs) if s.sharding is ParamSharding.REPLICATED]
         routed = [i for i, s in enumerate(specs) if s.sharding is not ParamSharding.REPLICATED]
 
-        n_missing = sum(1 for i in routed if id(params[i]) not in self._param_ns_homes)
-        if n_missing and not self._warned_missing_homes:
-            # Any home is mathematically valid (assignment only affects load balance),
-            # but a miss usually means homes were wired against stale param objects
-            # (e.g. before an fp32 main-param swap): surface it.
-            self._warned_missing_homes = True
-            log_single_rank(
-                logger,
-                logging.WARNING,
-                f"LayerShardedMuon: {n_missing}/{len(routed)} params missing from "
-                "param_ns_homes; falling back to round-robin (g=i%G, t=0). Load "
-                "balancing (LPT) is NOT in effect for these params.",
-            )
-        ns_homes = [
-            self._param_ns_homes.get(id(params[i]), (i % gtp_remat_size, 0)) for i in routed
-        ]
+        if self._rebalance_homes_per_call and gtp_remat_size * tp_size > 1:
+            per_call = assign_ns_homes_lpt(specs, gtp_remat_size, tp_size)
+            ns_homes = [per_call[i] for i in routed]
+        else:
+            n_missing = sum(1 for i in routed if id(params[i]) not in self._param_ns_homes)
+            if n_missing and not self._warned_missing_homes:
+                # Any home is mathematically valid (assignment only affects load balance),
+                # but a miss usually means homes were wired against stale param objects
+                # (e.g. before an fp32 main-param swap): surface it.
+                self._warned_missing_homes = True
+                log_single_rank(
+                    logger,
+                    logging.WARNING,
+                    f"LayerShardedMuon: {n_missing}/{len(routed)} params missing from "
+                    "param_ns_homes; falling back to round-robin (g=i%G, t=0). Load "
+                    "balancing (LPT) is NOT in effect for these params.",
+                )
+            ns_homes = [
+                self._param_ns_homes.get(id(params[i]), (i % gtp_remat_size, 0)) for i in routed
+            ]
         g_home = {n: home[0] for n, home in enumerate(ns_homes)}
 
         # This rank's share of the stage-1 exchange, by the rule the router itself applies
@@ -713,8 +762,6 @@ class LayerShardedMuon(TensorParallelMuon):
                 tp_exchanges[pd] = (positions, t_home)
 
         return _GroupExchangePlan(
-            param_ids=tuple(id(p) for p in params),
-            specs=specs,
             replicated=replicated,
             routed=routed,
             ns_homes=ns_homes,
@@ -733,9 +780,7 @@ class LayerShardedMuon(TensorParallelMuon):
                 streams[group_index].wait_event(ready)
                 torch.cuda.set_stream(streams[group_index])
             # Each param group may live in its own domain (dense vs expert).
-            gtp_remat_group, tp_group = self._group_process_groups.get(
-                group_index, (self.gtp_remat_group, self.tp_group)
-            )
+            gtp_remat_group, tp_group = self._group_axes(group_index, group)
 
             self._init_group(group)
             lr = group["lr"]
@@ -744,7 +789,12 @@ class LayerShardedMuon(TensorParallelMuon):
             params = [p for p in group["params"] if p.grad is not None]
             if not params:
                 continue
-            plan = self._plan_for(group_index, params, gtp_remat_group, tp_group)
+            # Offload repacks a stable chunk as a complete group. A changing grad mask
+            # within that group could otherwise cache exponentially many partial plans.
+            if len(params) == len(group["params"]):
+                plan = self._plan_for(params, gtp_remat_group, tp_group)
+            else:
+                plan = self._build_plan(params, gtp_remat_group, tp_group)
 
             # 1. Momentum update on the local shard.
             with _phase("momentum"):

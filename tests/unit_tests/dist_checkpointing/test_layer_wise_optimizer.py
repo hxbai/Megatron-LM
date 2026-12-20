@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 from copy import deepcopy
 from unittest import mock
@@ -28,6 +28,19 @@ from tests.unit_tests.dist_checkpointing import (
 from tests.unit_tests.test_utilities import Utils
 
 PARAM_LAYOUTS = ['padded', 'compact']
+
+
+def clone_to_cpu(value):
+    """Snapshot nested checkpoint state without retaining references to live tensors."""
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().clone()
+    if isinstance(value, dict):
+        return {key: clone_to_cpu(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [clone_to_cpu(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(clone_to_cpu(item) for item in value)
+    return deepcopy(value)
 
 
 def check_equal(input_1, input_2, path="state_dict"):
@@ -168,17 +181,6 @@ class TestLayerWiseOptimizer:
         """Compact Muon checkpoints remain compatible across the offload switch."""
 
         Utils.initialize_model_parallel(1, 1)
-
-        def clone_to_cpu(value):
-            if isinstance(value, torch.Tensor):
-                return value.detach().cpu().clone()
-            if isinstance(value, dict):
-                return {key: clone_to_cpu(item) for key, item in value.items()}
-            if isinstance(value, list):
-                return [clone_to_cpu(item) for item in value]
-            if isinstance(value, tuple):
-                return tuple(clone_to_cpu(item) for item in value)
-            return deepcopy(value)
 
         def snapshot_optimizer(optimizer):
             children = getattr(optimizer, 'chained_optimizers', ())

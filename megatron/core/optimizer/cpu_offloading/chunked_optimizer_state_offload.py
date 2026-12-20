@@ -144,6 +144,8 @@ class ChunkedOptimizerStateOffloader:
             accounts for compact int16 parameter remainders in the chunk plan.
         d2h_stream: Optional transfer stream shared by related optimizer wrappers.
         h2d_stream: Optional transfer stream shared by related optimizer wrappers.
+        partition_by_param_group: Select and chunk each parameter group independently for
+            collective optimizers, so a peer's dense inventory cannot change expert chunks.
     """
 
     def __init__(
@@ -156,6 +158,7 @@ class ChunkedOptimizerStateOffloader:
         optimizer_owned_master_dtypes: Mapping[torch.Tensor, torch.dtype] | None = None,
         d2h_stream: torch.cuda.Stream | None = None,
         h2d_stream: torch.cuda.Stream | None = None,
+        partition_by_param_group: bool = False,
     ) -> None:
         if chunk_size_bytes < 0:
             raise ValueError(f"chunk_size_bytes must be non-negative, got {chunk_size_bytes}")
@@ -211,12 +214,20 @@ class ChunkedOptimizerStateOffloader:
                     "optimizer_owned_master_dtypes requires an optimizer with master_weights"
                 )
 
-        self._selected_params = self._select_params_for_offload()
+        partitions = (
+            [self._unique_optimizer_params([group]) for group in optimizer.param_groups]
+            if partition_by_param_group
+            else [self._params]
+        )
+        selections = [self._select_params_for_offload(params) for params in partitions]
+        self._selected_params = tuple(param for selected in selections for param in selected)
         self._selected_param_ids = {id(param) for param in self._selected_params}
         self._resident_params = tuple(
             param for param in self._params if id(param) not in self._selected_param_ids
         )
-        self._chunks = self._build_chunks(self._selected_params)
+        self._chunks = tuple(
+            chunk for selected in selections for chunk in self._build_chunks(selected)
+        )
 
         # CPU canonical tensor state, an optimizer-owned ``state['master_param']`` included.
         self._cpu_state: Dict[torch.Tensor, Dict[str, torch.Tensor]] = collections.defaultdict(dict)
@@ -258,20 +269,21 @@ class ChunkedOptimizerStateOffloader:
             or id(param) in self._optimizer_owned_master_dtypes
         )
 
-    def _select_params_for_offload(self) -> tuple[torch.Tensor, ...]:
-        if not self._params or self.offload_fraction == 0.0:
+    def _select_params_for_offload(
+        self, params: Sequence[torch.Tensor]
+    ) -> tuple[torch.Tensor, ...]:
+        if not params or self.offload_fraction == 0.0:
             return ()
         if self.offload_fraction == 1.0:
-            return self._params
+            return tuple(params)
 
         target_bytes = math.ceil(
-            sum(self._estimated_bundle_bytes(param) for param in self._params)
-            * self.offload_fraction
+            sum(self._estimated_bundle_bytes(param) for param in params) * self.offload_fraction
         )
         # Prefer bundles that actually have a separate master, so a partial byte budget removes
         # both state and master residency before selecting state-only bundles. Python's sort is
         # stable, preserving optimizer order within the two classes.
-        candidates = sorted(self._params, key=lambda param: not self._param_has_master(param))
+        candidates = sorted(params, key=lambda param: not self._param_has_master(param))
         selected = []
         selected_bytes = 0
         for param in candidates:
