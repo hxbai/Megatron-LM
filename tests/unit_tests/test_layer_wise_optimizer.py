@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import os
 from contextlib import nullcontext
@@ -213,7 +213,7 @@ def test_layerwise_offload_rejects_multiple_nonempty_muon_children():
     optimizer.expt_dp_params_list = []
     optimizer.overlap_param_gather = False
 
-    with pytest.raises(AssertionError, match="at most one non-empty TensorParallelMuon child"):
+    with pytest.raises(AssertionError, match="at most one non-empty Muon child"):
         optimizer._enable_chunked_optimizer_state_offload(wrapped_optimizers)
 
 
@@ -321,6 +321,8 @@ def test_ddp_start_param_sync_skips_pinned_layerwise_buckets_and_selective_reset
     )
     dispatched = []
     ddp = SimpleNamespace(
+        overlap_param_gather_with_optimizer_step=False,
+        param_gather_bucket_groups=lambda force_sync=False: [pinned_layerwise, distopt_group],
         bucket_groups=[pinned_layerwise, distopt_group],
         expert_parallel_bucket_groups=[],
         _start_bucket_group_param_sync=lambda group, force_sync=False: dispatched.append(

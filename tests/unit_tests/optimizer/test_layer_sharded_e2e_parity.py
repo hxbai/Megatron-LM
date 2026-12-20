@@ -84,6 +84,7 @@ class _LayerShardedHarness(_Harness):
 
     def _on_model_built(self, model_chunks, optimizer, args):
         found = []
+        self.offload_managers = []
 
         def visit(opt):
             if isinstance(opt, LayerShardedMuon):
@@ -99,6 +100,9 @@ class _LayerShardedHarness(_Harness):
             # Float16OptimizerWithFloat16Params / FP32Optimizer store the base optimizer as
             # a plain attribute; vars() avoids triggering any property.
             inner = vars(opt).get('optimizer')
+            manager = vars(opt).get('_optimizer_state_offloader')
+            if isinstance(inner, TensorParallelMuon) and manager is not None:
+                self.offload_managers.append((inner, manager))
             if inner is not None and inner is not opt:
                 visit(inner)
 
@@ -257,6 +261,101 @@ def test_moe_hybrid_modes_match_duplicated_end_to_end(dense_mode, expert_mode):
             f"mode selects; got {got}, expected {expected}"
         )
         _assert_bitwise_across_ranks(loss_dup, loss_hybrid, label)
+    finally:
+        harness.teardown_method(None)
+        from megatron.core.tensor_parallel.generalized_tensor_parallelism import update_gtp_config
+
+        update_gtp_config(pad_for_alignment=16, calculate_per_token_loss=False)
+
+
+def _assert_pinned_host_state(managers):
+    for _, manager in managers:
+        manager.synchronize_for_checkpoint()
+        tensors = [tensor for state in manager._cpu_state.values() for tensor in state.values()]
+        tensors.extend(manager._cpu_master.values())
+        assert tensors, "Each exercised Muon manager must have canonical host state"
+        assert all(tensor.device.type == 'cpu' and tensor.is_pinned() for tensor in tensors)
+
+
+def _assert_offload_fraction(managers, fraction):
+    """Each group reaches its byte target with at most one partially budgeted bundle."""
+    for inner, manager in managers:
+        assert manager.offload_fraction == fraction
+        assert set(manager._cpu_state) == set(manager.selected_params)
+        for group in inner.param_groups:
+            params = set(group["params"])
+            if not params:
+                continue
+            selected = [p for p in manager.selected_params if p in params]
+            assert selected
+            if fraction == 1.0:
+                assert set(selected) == params
+                continue
+            total = sum(manager._estimated_bundle_bytes(p) for p in params)
+            sizes = [manager._estimated_bundle_bytes(p) for p in selected]
+            used = sum(sizes)
+            assert used - sizes[-1] < total * fraction <= used
+
+
+@pytest.mark.launch_on_gb200
+@pytest.mark.parametrize('fraction', [0.5, 1.0])
+@pytest.mark.parametrize("grid", ["dense-tp2", "moe-etp2", "moe-ep2"])
+def test_muon_chunked_offload_end_to_end(grid, fraction):
+    """Resident and offloaded production GPT updates match on dense/expert GTP grids."""
+    if Utils.world_size != 4:
+        pytest.skip('Requires exactly four ranks')
+    harness = _LayerShardedHarness()
+    harness.setup_method(None)
+    harness.seq_length = 64
+    harness.micro_batch_size = 1
+    common = dict(
+        _COMMON,
+        hidden_size=512,
+        ffn_hidden_size=1024,
+        muon_tp_mode='layer_sharded',
+        layer_wise_param_layout='compact',
+        ckpt_format='torch_dist',
+        async_save=False,
+    )
+    tp = 2
+    if grid != 'dense-tp2':
+        common.update(_MOE, moe_ffn_hidden_size=1024)
+    if grid == "moe-ep2":
+        tp = 1
+        common.update(
+            expert_model_parallel_size=2,
+            expert_tensor_parallel_size=1,
+            expert_tensor_parallel_num_weight_shards=2,
+            global_batch_size=4,
+        )
+    try:
+        reference = harness._run_test_helper(tp, _RECIPE, fp8_param_gather=False, **common)
+        assert not harness.offload_managers
+        actual = harness._run_test_helper(
+            tp,
+            _RECIPE,
+            fp8_param_gather=False,
+            **common,
+            chunked_optimizer_state_offload=True,
+            optimizer_state_offload_chunk_size_mb=1,
+            optimizer_state_offload_fraction=fraction,
+        )
+        _assert_pinned_host_state(harness.offload_managers)
+        _assert_offload_fraction(harness.offload_managers, fraction)
+        assert len(harness.offload_managers) == 1
+        if grid == "moe-ep2":
+            inner, _ = harness.offload_managers[0]
+            assert {g["is_expert_parallel"] for g in inner.param_groups if g["params"]} == {
+                False,
+                True,
+            }
+        assert all(len(manager.chunks) > 1 for _, manager in harness.offload_managers)
+        assert all(
+            inner._rebalance_homes_per_call
+            for inner, _ in harness.offload_managers
+            if isinstance(inner, LayerShardedMuon)
+        )
+        _assert_bitwise_across_ranks(reference, actual, f'{grid} offload {fraction}')
     finally:
         harness.teardown_method(None)
         from megatron.core.tensor_parallel.generalized_tensor_parallelism import update_gtp_config

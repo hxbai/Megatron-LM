@@ -119,3 +119,17 @@ The chunk size therefore bounds the tensor-state portion of optimizer initializa
 updates, and the offloader's own load conversions. It does not bound the full selected master
 window or all temporary memory internal to a distributed checkpoint strategy. The legacy torch
 checkpoint path can reconstruct the full state on CUDA and is not supported.
+
+### Layer-sharded Muon offload
+
+Muon selects atomic state and master-weight bundles independently per parameter group.
+The selected bytes can exceed the requested fraction by less than one bundle per group.
+For example, at 50% offload, groups of one and seven equal-size parameters select one
+and four parameters respectively. Even with a zero chunk target, separate groups retain
+their own boundaries. Peers in each communication domain must agree on group membership
+and parameter order.
+
+Repacked groups retain their dense or expert communication domain. Layer-sharded Muon
+balances Newton-Schulz work within each chunk and caches the routing metadata by ordered
+parameter identities and process groups. If some gradients are missing, the active subset
+uses a temporary plan.

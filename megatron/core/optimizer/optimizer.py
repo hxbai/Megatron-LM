@@ -1,4 +1,4 @@
-# Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 """Megatron optimizer."""
 
@@ -361,6 +361,7 @@ class MegatronOptimizer(ABC):
         optimizer_owned_master_dtypes: Dict[torch.Tensor, torch.dtype] | None = None,
         d2h_stream: torch.cuda.Stream | None = None,
         h2d_stream: torch.cuda.Stream | None = None,
+        partition_by_param_group: bool = False,
     ) -> None:
         """Enable chunked state execution for this wrapped optimizer.
 
@@ -372,6 +373,7 @@ class MegatronOptimizer(ABC):
                 a separate ``master_param`` entry for them.
             d2h_stream: Optional D2H stream shared by related optimizer wrappers.
             h2d_stream: Optional H2D stream shared by related optimizer wrappers.
+            partition_by_param_group: Select offloaded bundles and plan chunks per group.
         """
 
         if (
@@ -389,6 +391,7 @@ class MegatronOptimizer(ABC):
             optimizer_owned_master_dtypes=optimizer_owned_master_dtypes,
             d2h_stream=d2h_stream,
             h2d_stream=h2d_stream,
+            partition_by_param_group=partition_by_param_group,
         )
 
     def set_optimizer_state_offload_deferred_lifecycle(

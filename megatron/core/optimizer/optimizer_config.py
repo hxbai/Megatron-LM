@@ -1,4 +1,4 @@
-# Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
 import fnmatch
 import logging
@@ -839,10 +839,6 @@ class OptimizerConfig:
                 assert self.layer_wise_param_layout == "compact", (
                     "Muon optimizer state offload requires the compact LayerWise layout "
                     "(--layer-wise-param-layout compact)"
-                )
-                assert 'layer_sharded' not in (self.muon_tp_mode, muon_expert_tp_mode), (
-                    "Muon chunked optimizer state offload does not support "
-                    "muon_tp_mode='layer_sharded' or muon_expert_tp_mode='layer_sharded'"
                 )
                 assert not muon_modes_are_hybrid(self), (
                     "Muon chunked optimizer state offload does not support hybrid Muon TP modes "
